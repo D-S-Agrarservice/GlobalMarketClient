@@ -127,6 +127,8 @@ const state: UiState = {
     openOffersCount: 0,
     vehiclesSupported: false,
     openVehicleListingsCount: 0,
+    animalsSupported: false,
+    openAnimalListingsCount: 0,
     approvedCount: 0,
     pendingCount: 0,
     rejectedCount: 0,
@@ -1665,6 +1667,15 @@ function renderDashboardHtml(): string {
               ? `
           <span class="rounded bg-indigo-500/15 border border-indigo-500/30 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
             🚜 ${escapeHtml(t("vehiclesBadge", { count: state.snapshot.openVehicleListingsCount }))}
+          </span>
+          `
+              : ""
+          }
+          ${
+            state.snapshot.animalsSupported
+              ? `
+          <span class="rounded bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+            🐄 ${escapeHtml(t("animalsBadge", { count: state.snapshot.openAnimalListingsCount }))}
           </span>
           `
               : ""

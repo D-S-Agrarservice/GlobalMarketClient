@@ -133,6 +133,9 @@ pub struct ServerHandshake {
     /// Capability gate for the Stage 3 cross-server used vehicle market (Spec Section 3.6).
     #[serde(default)]
     pub vehicles_supported: bool,
+    /// Capability gate for the Stage 4 cross-server animal market (Spec Section 3.7).
+    #[serde(default)]
+    pub animals_supported: bool,
     /// Optional maintenance / restart / info notice (Spec Section 3.1.3).
     #[serde(default)]
     pub notice: Option<ServerNotice>,
@@ -731,6 +734,186 @@ pub struct VehicleStateResponse {
     pub action_results: Vec<VehicleActionResultDto>,
     pub settlements: Vec<VehicleSettlementDto>,
     /// Secret the backend issued in this response (once, on registration; shared with contracts).
+    #[serde(skip)]
+    pub server_secret: Option<ServerSecret>,
+}
+
+/// Animal market sub-actions are the same as the vehicle market's (Spec Section 3.7).
+pub type AnimalSubAction = VehicleSubAction;
+
+/// Largest herd per listing (Spec Section 3.7).
+pub const MAX_ANIMALS_PER_LISTING: i64 = 250;
+/// Highest age in months (Spec Section 3.7).
+pub const MAX_ANIMAL_AGE_MONTHS: i64 = 60;
+/// Maximum number of breed-specific extra attributes on `<animals>` (Spec Section 3.7).
+pub const MAX_ANIMAL_EXTRAS: usize = 16;
+/// Maximum length of one extra attribute value (Spec Section 3.7).
+pub const MAX_ANIMAL_EXTRA_VALUE_CHARS: usize = 128;
+
+/// `subType` / `type`: `^[A-Z][A-Z0-9_]{0,63}$` (any breed name, Spec Section 3.7).
+pub fn is_valid_animal_type_name(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_uppercase())
+        && raw.len() <= 64
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Name of an extra attribute: `^[A-Za-z][A-Za-z0-9_]{0,31}$` (Spec Section 3.7).
+pub fn is_valid_animal_extra_name(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+        && raw.len() <= 32
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Herd snapshot (`<animals>` / `animals`): one cluster of one breed. Breed-specific values the
+/// game saves for the cluster travel as opaque text pairs in `extra` (Spec Section 3.7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimalsDto {
+    pub sub_type: String,
+    #[serde(rename = "type")]
+    pub animal_type: String,
+    pub num_animals: i64,
+    pub age: i64,
+    pub health: i64,
+    pub reproduction: i64,
+    /// Breed-specific extra attributes, passed through unchanged.
+    #[serde(default)]
+    pub extra: std::collections::BTreeMap<String, String>,
+}
+
+impl AnimalsDto {
+    /// `true` when the snapshot keeps every limit of Spec Section 3.7.
+    pub fn is_valid(&self) -> bool {
+        is_valid_animal_type_name(&self.sub_type)
+            && is_valid_animal_type_name(&self.animal_type)
+            && (1..=MAX_ANIMALS_PER_LISTING).contains(&self.num_animals)
+            && (0..=MAX_ANIMAL_AGE_MONTHS).contains(&self.age)
+            && (0..=100).contains(&self.health)
+            && (0..=100).contains(&self.reproduction)
+            && self.extra.len() <= MAX_ANIMAL_EXTRAS
+            && self.extra.iter().all(|(k, v)| {
+                is_valid_animal_extra_name(k) && v.chars().count() <= MAX_ANIMAL_EXTRA_VALUE_CHARS
+            })
+    }
+}
+
+/// Outgoing Stage 4 action parsed from `write/animalAction_<date>_<seq>.xml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimalActionRequest {
+    pub sub_action: AnimalSubAction,
+    pub action_id: String,
+    pub server_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub farm_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub farm_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    /// `CANCEL_LISTING` of a listing whose `CREATE_LISTING` result was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_action_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sale_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_hours: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_ids: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animals: Option<AnimalsDto>,
+    /// The `<animals>` element had more extra attributes than [`MAX_ANIMAL_EXTRAS`] (the rest was dropped).
+    #[serde(skip)]
+    pub extras_truncated: bool,
+    /// Secret the mod sent along (`request#serverSecret`), `None` if it knows none yet.
+    #[serde(skip)]
+    pub server_secret: Option<ServerSecret>,
+}
+
+impl AnimalActionRequest {
+    /// Checks the limits before anything is sent, so a broken snapshot gets a `REJECTED` result
+    /// (`INVALID_REQUEST`) and the mod releases its escrow (Spec Section 3.7).
+    pub fn local_rejection_reason(&self) -> Option<&'static str> {
+        if self.sub_action != AnimalSubAction::CreateListing {
+            return None;
+        }
+        match self.animals.as_ref() {
+            Some(animals) if animals.is_valid() && !self.extras_truncated => None,
+            _ => Some("INVALID_REQUEST"),
+        }
+    }
+}
+
+/// Open online animal listing (`<listings><listing>`). Other savegames' `seller_server_id` and
+/// `create_action_id` are `""` (masked by the backend) and are passed through unchanged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineAnimalListingDto {
+    pub remote_id: String,
+    pub create_action_id: String,
+    pub sale_mode: String,
+    pub seller_server_id: String,
+    pub seller_farm_id: i32,
+    pub seller_name: String,
+    pub price_factor: f64,
+    pub remaining_seconds: i64,
+    pub status: String,
+    pub animals: AnimalsDto,
+}
+
+/// Result of one animal action (`<actionResults><result>`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimalActionResultDto {
+    pub action_id: String,
+    pub sub_action: String,
+    pub status: String,
+    pub reason: String,
+    pub remote_id: String,
+    /// `CREATE_LISTING`: its own `action_id`; `CANCEL_LISTING`: the listing's.
+    pub create_action_id: String,
+    pub remaining_seconds: i64,
+    /// Accepted `BUY_LISTING` and `CANCEL_LISTING` (except `NOT_CREATED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animals: Option<AnimalsDto>,
+}
+
+/// Animal market settlement (`<settlements><settlement>`): `LISTING_SOLD`, `LISTING_BOUGHT`, `LISTING_EXPIRED`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimalSettlementDto {
+    pub settlement_id: String,
+    #[serde(rename = "type")]
+    pub settlement_type: String,
+    pub target_server_id: String,
+    pub target_farm_id: i32,
+    pub remote_id: String,
+    /// `LISTING_SOLD`, `LISTING_EXPIRED`; else `""`.
+    pub create_action_id: String,
+    /// `LISTING_BOUGHT`; else `""`.
+    pub buy_action_id: String,
+    pub price_factor: f64,
+    /// `LISTING_SOLD`; else `""`.
+    pub buyer_name: String,
+    /// `LISTING_BOUGHT`; else `""`.
+    pub seller_name: String,
+    /// `LISTING_BOUGHT`, `LISTING_EXPIRED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animals: Option<AnimalsDto>,
+}
+
+/// Complete Stage 4 animal market state (`GET /api/v1/animals/state` & `POST /api/v1/animals/actions`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimalStateResponse {
+    pub updated_at: i64,
+    pub listings: Vec<OnlineAnimalListingDto>,
+    pub action_results: Vec<AnimalActionResultDto>,
+    pub settlements: Vec<AnimalSettlementDto>,
+    /// Secret the backend issued in this response (once, on registration; shared with the other boards).
     #[serde(skip)]
     pub server_secret: Option<ServerSecret>,
 }

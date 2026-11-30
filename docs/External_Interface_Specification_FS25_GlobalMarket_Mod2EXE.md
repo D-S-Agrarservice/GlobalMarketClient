@@ -75,7 +75,7 @@ All paths are relative to `.../FarmingSimulator2025/modSettings/FS25_GlobalMarke
 3. **Locale-independent number formatting & 32-bit integer clamping:**
    Floats are written with a decimal point regardless of the system locale (`format!("{trend:.2}")`). Integer liter amounts (`fillLevel`, `greatDemandRemaining`) are clamped to `0..=i32::MAX` (`2_147_483_647`) before export, because `XMLFile:getInt()` in the GIANTS Engine reads signed 32-bit integers.
 4. **Wildcard routing in `write/`:**
-   The client watcher (`notify` file system events plus a `1 s` polling fallback) handles every `*.xml` file in `write/`. It reads the root attribute `<gmDataSync action="...">` with `quick-xml` (`updateWhitelist`, `transaction`, `selectMarket`, `contractAction`, `vehicleAction`; `animalAction` follows with stage 4; unknown actions are ignored).
+   The client watcher (`notify` file system events plus a `1 s` polling fallback) handles every `*.xml` file in `write/`. It reads the root attribute `<gmDataSync action="...">` with `quick-xml` (`updateWhitelist`, `transaction`, `selectMarket`, `contractAction`, `vehicleAction`, `animalAction`; unknown actions are ignored).
    * The file is deleted after successful processing (`std::fs::remove_file`).
    * If the backend is unreachable, the file stays in `write/` and is sent again on the next attempt. Repeated sends are safe because every transaction and action carries an idempotent id.
 
@@ -555,7 +555,7 @@ From `FS25_GlobalMarket v0.9.9.34` the mod supports cross-server exchange of pla
 
 ### 3.7 Cross-Server Animal Market (Stage 4: `animalAction` & `animalData`)
 
-> **Status:** draft by the mod side (2026-11-30), not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. The local animal market (fixed price, great demand, auctions, NPC dealers) is finished in the mod from `FS25_GlobalMarket v0.11.0.16` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through `globalMarketOnline#animalsSupported="true"` (same capability principle as `contractsSupported` / `vehiclesSupported`): the client sets the flag only while it is connected and the backend reports `animals_supported: true` in `/api/v1/meta/status` (default `false`).
+> **Status:** draft by the mod side (2026-11-30). Client: implemented on `develop_floowy` (not released yet), including the client's mock mode, which simulates the animal market so the mod side can test without a backend. Backend: not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. The local animal market (fixed price, great demand, auctions, NPC dealers) is finished in the mod from `FS25_GlobalMarket v0.11.0.16` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through `globalMarketOnline#animalsSupported="true"` (same capability principle as `contractsSupported` / `vehiclesSupported`): the client sets the flag only while it is connected and the backend reports `animals_supported: true` in `/api/v1/meta/status` (default `false`).
 
 The flow deliberately matches the used vehicle market (3.6): the same sub-actions, the same escrow, reconciliation and settlement rules, the same server secret. Differences exist only in the content (`<animals>` instead of `<vehicle>`), the price range and the delivery on the buyer side. Anything not stated otherwise here works as in 3.6.
 
@@ -578,7 +578,8 @@ The flow deliberately matches the used vehicle market (3.6): the same sub-action
 * **Foreign ids (masking, as in 3.6):** on foreign listings `sellerServerId` and `createActionId` are empty (`""`). Lua treats listings with a non-empty `sellerServerId` as its own.
 * **A missing `<listings>` leaves the board in Lua unchanged, an empty `<listings>` clears it** (as in 3.6). Files with results only must not contain an empty `<listings>`.
 * **Local or online:** when listing, the player chooses "Local" (in-game months, no bridge traffic) or "Online". Local NPC dealers never touch online listings. Online auctions are **not** part of this section; `saleMode` is always `FIXED`, `AUCTION` stays reserved and gets its own issue.
-* **Incompatible animal system mods** (e.g. RealisticLivestock): the animal market is switched off there, locally and online; Lua writes no `animalAction` files.
+* **Animal system mods** (e.g. EAS, RealisticLivestock): for now the animal market is switched off there, locally and online; Lua writes no `animalAction` files. Support is planned (`D-S-Agrarservice/FS25_GlobalMarket#55`); they are excluded only because the integration is not done yet.
+  * The limits of this section follow the base game: `AnimalCluster` clamps `age` to `0..60` months on load and on aging and sends it with 6 bits in multiplayer. With the integration of such mods, the `<animals>` format and its limits (age, herd size, extra values) are extended together in this spec, the client and the backend.
 * **Rejection reasons (`reason`):** as in 3.6 (`INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING`, `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED`, `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED`); from the client `SERVER_SECRET_INVALID`, `ANIMALS_NOT_SUPPORTED`, `INVALID_REQUEST` (limits above exceeded).
 * **JSON mapping (Client <-> Backend):** as in 3.6 (camelCase attribute = snake_case field). `<animals>` becomes the nested object `animals` with `sub_type`, `type`, `num_animals`, `age`, `health`, `reproduction` and `extra` (object of text pairs, e.g. `{"name": "Blitz", "fitness": "80"}`). The client writes `extra` back as attributes on `<animals>`. Animal settlement ids start with `as_` and are acknowledged through `/animals/actions`. Routes: `GET /api/v1/animals/state?server_id=...` and `POST /api/v1/animals/actions` (baseline in `D-S-Agrarservice/GlobalMarketServer#28`).
 
@@ -667,11 +668,12 @@ The production implementation of the XML bridge lives in the `GlobalMarketClient
 | Topic | Source |
 | :--- | :--- |
 | Path resolution per OS and edition (`BridgePaths`, `resolve_bridge_paths`) | `src-tauri/src/bridge/paths.rs` |
-| Reading `write/` packets (`IncomingPacket`: `UpdateWhitelist`, `Transactions`, `ContractActions`, `VehicleActions`, `SelectMarket`, `IgnoredUnknownAction`), writing `read/` files and the heartbeat, retention limits, atomic writes | `src-tauri/src/bridge/xml.rs` |
+| Reading `write/` packets (`IncomingPacket`: `UpdateWhitelist`, `Transactions`, `ContractActions`, `VehicleActions`, `AnimalActions`, `SelectMarket`, `IgnoredUnknownAction`), writing `read/` files and the heartbeat, retention limits, atomic writes | `src-tauri/src/bridge/xml.rs` |
 | Main loop: polling, backend calls, retries, capability flags, map / identity handling | `src-tauri/src/bridge/coordinator.rs` |
 | Offline reasons and server notices (3.1.3) | `src-tauri/src/bridge/notice.rs` |
 | Logo conversion to `.dds` (3.1) | `src-tauri/src/bridge/dds.rs` |
-| Backend DTOs (`MarketItemDto`, `TransactionRequest`, contract / vehicle DTOs, `LoadedMap`) | `src-tauri/src/api/types.rs` |
+| Backend DTOs (`MarketItemDto`, `TransactionRequest`, contract / vehicle / animal DTOs, `LoadedMap`) | `src-tauri/src/api/types.rs` |
+| Animal market: HTTP routes, bridge logic, mock simulation | `src-tauri/src/api/fastapi/animals.rs`, `src-tauri/src/bridge/coordinator/animals.rs`, `src-tauri/src/api/mock/animals.rs` |
 | HTTP client for the FastAPI backend (routes, headers, error codes) | `src-tauri/src/api/fastapi.rs` |
 | Integration tests of the bridge (mock backend on `127.0.0.1`) | `src-tauri/tests/bridge_suite.rs` |
 

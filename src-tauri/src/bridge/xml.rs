@@ -5,10 +5,11 @@
 //! 2. **Atomic writes** via sibling `.staging/*.tmp` (outside `read/`, so Lua's `getFiles(read/)`
 //!    never sees half-written temp files!) + `std::fs::rename` with Windows file-lock retry.
 //! 3. Invariant dot-decimal floats (`0.92`) and safe 32-bit clamping (`0..=i32::MAX`) for GIANTS C++ `getInt`.
-//! 4. Polymorphic `<gmDataSync action="...">` routing (`updateWhitelist`, `transaction`, `contractAction`, `vehicleAction`, silent skip on unknown).
+//! 4. Polymorphic `<gmDataSync action="...">` routing (`updateWhitelist`, `transaction`, `contractAction`, `vehicleAction`, `animalAction`, `selectMarket`, silent skip on unknown).
 
 use crate::api::types::{
-    ContractActionRequest, ContractActionResultDto, ContractStateResponse, ContractSubAction,
+    is_valid_animal_extra_name, AnimalActionRequest, AnimalActionResultDto, AnimalStateResponse,
+    AnimalSubAction, AnimalsDto, MAX_ANIMAL_EXTRAS, ContractActionRequest, ContractActionResultDto, ContractStateResponse, ContractSubAction,
     MarketItemDto, ServerSecret, TransactionRequest, TransactionType, VehicleActionRequest,
     VehicleActionResultDto, VehicleConfigDto, VehicleDto, VehicleStateResponse, VehicleSubAction,
     WhitelistItemDto, WhitelistSyncRequest, MAX_VEHICLE_CONFIGS,
@@ -16,6 +17,7 @@ use crate::api::types::{
 use quick_xml::escape::escape;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,6 +38,8 @@ pub const MAX_RETAINED_CONTRACT_SYNC_FILES: usize = 32;
 
 /// Separate retention cap for unread `gmVehicleSync_*.xml` files in `read/` (Spec Section 3.6).
 pub const MAX_RETAINED_VEHICLE_SYNC_FILES: usize = 32;
+/// Separate retention cap for unread `gmAnimalSync_*.xml` files in `read/` (Spec Section 3.7).
+pub const MAX_RETAINED_ANIMAL_SYNC_FILES: usize = 32;
 
 /// Maximum UTF-8 byte & character length accepted by `GlobalMarketBranding.lua` (`MAX_MARKET_NAME_LEN = 48`).
 pub const MAX_MARKET_NAME_BYTES: usize = 48;
@@ -156,6 +160,8 @@ pub enum IncomingPacket {
     ContractActions(Vec<ContractActionRequest>),
     /// Stage 3 vehicle market actions (`action="vehicleAction"`, Spec Section 3.6).
     VehicleActions(Vec<VehicleActionRequest>),
+    /// Stage 4 animal market actions (`action="animalAction"`, Spec Section 3.7).
+    AnimalActions(Vec<AnimalActionRequest>),
     /// In-game market switch (`action="selectMarket"`, Spec Section 3.1.2): `None` = Official Global Market.
     SelectMarket(Option<String>),
     IgnoredUnknownAction(String),
@@ -206,6 +212,8 @@ pub struct HeartbeatExtras<'a> {
     pub offline_reason: Option<&'a str>,
     /// Stage 3 capability flag `vehiclesSupported` (Spec Section 3.6), only `true` while connected.
     pub vehicles_supported: bool,
+    /// Stage 4 capability flag `animalsSupported` (Spec Section 3.7), only `true` while connected.
+    pub animals_supported: bool,
 }
 
 /// Compares SemVer (`MAJOR.MINOR.PATCH`) and 4-part (`MAJOR.MINOR.PATCH.BUILD`) version strings
@@ -393,6 +401,9 @@ pub fn write_heartbeat_xml_with_extras(
 
     if is_connected && extras.vehicles_supported {
         root_attrs.push_str(" vehiclesSupported=\"true\"");
+    }
+    if is_connected && extras.animals_supported {
+        root_attrs.push_str(" animalsSupported=\"true\"");
     }
 
     if effective.is_private_market {
@@ -1057,6 +1068,205 @@ pub fn prune_vehicle_sync_xmls(read_dir: &Path, keep_newest: usize) {
     prune_prefixed_sync_xmls(read_dir, "gmVehicleSync_", keep_newest);
 }
 
+/// Writes `<animals>` (Spec Section 3.7) at the given indentation. The required attributes come
+/// first, then every extra attribute exactly as received (name check repeated here, so a broken
+/// backend value can never produce invalid XML).
+fn push_animals_xml(xml: &mut String, animals: &AnimalsDto, indent: &str) {
+    xml.push_str(&format!(
+        "{indent}<animals subType=\"{}\" type=\"{}\" numAnimals=\"{}\" age=\"{}\" health=\"{}\" reproduction=\"{}\"",
+        escape(animals.sub_type.trim()),
+        escape(animals.animal_type.trim()),
+        animals.num_animals.clamp(0, i32::MAX as i64),
+        animals.age.clamp(0, i32::MAX as i64),
+        animals.health.clamp(0, 100),
+        animals.reproduction.clamp(0, 100),
+    ));
+    for (name, value) in animals.extra.iter().take(MAX_ANIMAL_EXTRAS) {
+        if !is_valid_animal_extra_name(name) || is_reserved_animal_attr(name) {
+            continue;
+        }
+        xml.push_str(&format!(" {name}=\"{}\"", escape(value.as_str())));
+    }
+    xml.push_str(" />\n");
+}
+
+/// Attribute names of `<animals>` that are not extras.
+fn is_reserved_animal_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "subType" | "type" | "numAnimals" | "age" | "health" | "reproduction"
+    )
+}
+
+fn push_animal_results_xml(xml: &mut String, results: &[AnimalActionResultDto]) {
+    xml.push_str("    <actionResults>\n");
+    for r in results {
+        let aid = escape(r.action_id.trim());
+        if aid.is_empty() {
+            continue;
+        }
+        let status = escape(if r.status.trim().is_empty() {
+            "REJECTED"
+        } else {
+            r.status.trim()
+        });
+        xml.push_str(&format!(
+            "        <result actionId=\"{aid}\" subAction=\"{}\" status=\"{status}\" reason=\"{}\" remoteId=\"{}\" createActionId=\"{}\" remainingSeconds=\"{}\"",
+            escape(r.sub_action.trim()),
+            escape(r.reason.trim()),
+            escape(r.remote_id.trim()),
+            escape(r.create_action_id.trim()),
+            r.remaining_seconds.clamp(0, i32::MAX as i64),
+        ));
+        match r.animals {
+            Some(ref animals) => {
+                xml.push_str(">\n");
+                push_animals_xml(xml, animals, "            ");
+                xml.push_str("        </result>\n");
+            }
+            None => xml.push_str(" />\n"),
+        }
+    }
+    xml.push_str("    </actionResults>\n");
+}
+
+fn new_animal_sync_path(read_dir: &Path) -> PathBuf {
+    let ts = now_unix_secs();
+    let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    read_dir.join(format!("gmAnimalSync_{ts}_{seq:06}.xml"))
+}
+
+/// Atomically writes `read/gmAnimalSync_<ts>_<seq>.xml` (`action="animalData"`, Spec Section 3.7).
+/// Own filename class, so no other retention ever evicts unread animal results or settlements.
+pub fn write_animal_data_xml(
+    staging_dir: &Path,
+    read_dir: &Path,
+    state: &AnimalStateResponse,
+) -> Result<PathBuf, String> {
+    write_animal_data_xml_with_identity(staging_dir, read_dir, state, None)
+}
+
+/// Same as [`write_animal_data_xml`], plus `<serverIdentity serverId serverSecret />` while the mod
+/// does not have the savegame's secret yet (one secret for all boards, Spec Section 3.5).
+pub fn write_animal_data_xml_with_identity(
+    staging_dir: &Path,
+    read_dir: &Path,
+    state: &AnimalStateResponse,
+    identity: Option<(&str, &ServerSecret)>,
+) -> Result<PathBuf, String> {
+    let target_path = new_animal_sync_path(read_dir);
+    let mut xml = String::with_capacity(
+        256 + state.listings.len() * 600
+            + state.action_results.len() * 500
+            + state.settlements.len() * 600,
+    );
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>\n");
+    xml.push_str("<gmDataSync action=\"animalData\">\n");
+    if let Some((server_id, secret)) = identity {
+        xml.push_str(&format!(
+            "    <serverIdentity serverId=\"{}\" serverSecret=\"{}\" />\n",
+            escape(server_id.trim()),
+            escape(secret.expose())
+        ));
+    }
+
+    xml.push_str("    <listings>\n");
+    for l in &state.listings {
+        let rid = escape(l.remote_id.trim());
+        if rid.is_empty() {
+            continue;
+        }
+        let sale_mode = escape(if l.sale_mode.trim().is_empty() {
+            "FIXED"
+        } else {
+            l.sale_mode.trim()
+        });
+        let status = escape(if l.status.trim().is_empty() {
+            "OPEN"
+        } else {
+            l.status.trim()
+        });
+        // Masked ids of other savegames stay `""`: the mod treats them as foreign listings.
+        xml.push_str(&format!(
+            "        <listing remoteId=\"{rid}\" createActionId=\"{}\" saleMode=\"{sale_mode}\" sellerServerId=\"{}\" sellerFarmId=\"{}\" sellerName=\"{}\" priceFactor=\"{}\" remainingSeconds=\"{}\" status=\"{status}\">\n",
+            escape(l.create_action_id.trim()),
+            escape(l.seller_server_id.trim()),
+            l.seller_farm_id.clamp(0, i32::MAX),
+            escape(l.seller_name.trim()),
+            fmt_float(l.price_factor),
+            l.remaining_seconds.clamp(0, i32::MAX as i64),
+        ));
+        push_animals_xml(&mut xml, &l.animals, "            ");
+        xml.push_str("        </listing>\n");
+    }
+    xml.push_str("    </listings>\n");
+
+    push_animal_results_xml(&mut xml, &state.action_results);
+
+    xml.push_str("    <settlements>\n");
+    for s in &state.settlements {
+        let sid = escape(s.settlement_id.trim());
+        if sid.is_empty() {
+            continue;
+        }
+        xml.push_str(&format!(
+            "        <settlement settlementId=\"{sid}\" type=\"{}\" targetServerId=\"{}\" targetFarmId=\"{}\" remoteId=\"{}\" createActionId=\"{}\" buyActionId=\"{}\" priceFactor=\"{}\" buyerName=\"{}\" sellerName=\"{}\"",
+            escape(s.settlement_type.trim()),
+            escape(s.target_server_id.trim()),
+            s.target_farm_id.clamp(0, i32::MAX),
+            escape(s.remote_id.trim()),
+            escape(s.create_action_id.trim()),
+            escape(s.buy_action_id.trim()),
+            fmt_float(s.price_factor),
+            escape(s.buyer_name.trim()),
+            escape(s.seller_name.trim()),
+        ));
+        match s.animals {
+            Some(ref animals) => {
+                xml.push_str(">\n");
+                push_animals_xml(&mut xml, animals, "            ");
+                xml.push_str("        </settlement>\n");
+            }
+            None => xml.push_str(" />\n"),
+        }
+    }
+    xml.push_str("    </settlements>\n");
+    xml.push_str("</gmDataSync>\n");
+
+    atomic_write_utf8_no_bom(staging_dir, &target_path, &xml)?;
+    prune_animal_sync_xmls(read_dir, MAX_RETAINED_ANIMAL_SYNC_FILES);
+    Ok(target_path)
+}
+
+/// Atomically writes a `gmAnimalSync_*.xml` with `<actionResults>` only. A missing `<listings>`
+/// keeps the mod's board, an empty one would clear it (used while no authenticated board is available).
+pub fn write_animal_results_xml(
+    staging_dir: &Path,
+    read_dir: &Path,
+    results: &[AnimalActionResultDto],
+) -> Result<PathBuf, String> {
+    let target_path = new_animal_sync_path(read_dir);
+    let mut xml = String::with_capacity(256 + results.len() * 300);
+    xml.push_str("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>\n");
+    xml.push_str("<gmDataSync action=\"animalData\">\n");
+    push_animal_results_xml(&mut xml, results);
+    xml.push_str("</gmDataSync>\n");
+
+    atomic_write_utf8_no_bom(staging_dir, &target_path, &xml)?;
+    prune_animal_sync_xmls(read_dir, MAX_RETAINED_ANIMAL_SYNC_FILES);
+    Ok(target_path)
+}
+
+/// Returns `true` when at least one unread `gmAnimalSync_*.xml` file is present in `read_dir`.
+pub fn has_unread_animal_sync_xml(read_dir: &Path) -> bool {
+    has_unread_prefixed_sync_xml(read_dir, "gmAnimalSync_")
+}
+
+/// Prunes `gmAnimalSync_*.xml` files in `read_dir` independently of all other sync files.
+pub fn prune_animal_sync_xmls(read_dir: &Path, keep_newest: usize) {
+    prune_prefixed_sync_xmls(read_dir, "gmAnimalSync_", keep_newest);
+}
+
 fn has_unread_prefixed_sync_xml(read_dir: &Path, prefix: &str) -> bool {
     fs::read_dir(read_dir)
         .ok()
@@ -1118,13 +1328,14 @@ fn prune_prefixed_sync_xmls(read_dir: &Path, prefix: &str, keep_newest: usize) {
     }
 }
 
-/// Removes unread `read/gmDataSync_*.xml`, `read/gmContractSync_*.xml` & `read/gmVehicleSync_*.xml` and any leftover
+/// Removes unread `read/gmDataSync_*.xml`, `gmContractSync_*.xml`, `gmVehicleSync_*.xml` & `gmAnimalSync_*.xml` and any leftover
 /// `.staging/*.tmp` files while keeping `globalMarketOnline.xml` intact (used during live market/token
 /// restarts so Dedicated Server Lua polling never sees a transient missing heartbeat file).
 pub fn cleanup_bridge_transfer_files(read_dir: &Path, staging_dir: &Path) {
     prune_market_data_xmls(read_dir, 0);
     prune_contract_sync_xmls(read_dir, 0);
     prune_vehicle_sync_xmls(read_dir, 0);
+    prune_animal_sync_xmls(read_dir, 0);
     if let Ok(entries) = fs::read_dir(staging_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1339,6 +1550,106 @@ fn flush_vehicle_request(
     out.push(request);
 }
 
+/// Reads `<animals>` of an `animalAction` request (Spec Section 3.7). Unknown attributes become
+/// extras; more than [`MAX_ANIMAL_EXTRAS`] marks the request as truncated, so it is rejected.
+fn parse_animals_start(e: &BytesStart<'_>) -> (AnimalsDto, bool) {
+    let mut animals = AnimalsDto {
+        sub_type: String::new(),
+        animal_type: String::new(),
+        num_animals: 0,
+        age: 0,
+        health: 0,
+        reproduction: 0,
+        extra: BTreeMap::new(),
+    };
+    let int = |raw: &str| parse_f64_opt(raw).map_or(-1, |n| n.round() as i64);
+    let mut truncated = false;
+    for (key, val) in attribute_pairs(e) {
+        match key.as_str() {
+            "subType" => animals.sub_type = val,
+            "type" => animals.animal_type = val,
+            "numAnimals" => animals.num_animals = int(&val),
+            "age" => animals.age = int(&val),
+            "health" => animals.health = int(&val),
+            "reproduction" => animals.reproduction = int(&val),
+            _ if animals.extra.len() < MAX_ANIMAL_EXTRAS => {
+                animals.extra.insert(key, val);
+            }
+            _ => truncated = true,
+        }
+    }
+    (animals, truncated)
+}
+
+/// Turns a parsed `<request>` (same attributes as the vehicle market) into an animal action.
+fn into_animal_request(v: VehicleActionRequest) -> AnimalActionRequest {
+    AnimalActionRequest {
+        sub_action: v.sub_action,
+        action_id: v.action_id,
+        server_id: v.server_id,
+        farm_id: v.farm_id,
+        farm_name: v.farm_name,
+        remote_id: v.remote_id,
+        create_action_id: v.create_action_id,
+        sale_mode: v.sale_mode,
+        price_factor: v.price_factor,
+        duration_hours: v.duration_hours,
+        settlement_ids: v.settlement_ids,
+        animals: None,
+        extras_truncated: false,
+        server_secret: v.server_secret,
+    }
+}
+
+/// A `<request>` of `animalAction` while its `<animals>` child is read.
+struct PendingAnimalRequest {
+    sub_action: Option<AnimalSubAction>,
+    request: AnimalActionRequest,
+}
+
+fn parse_animal_request_start(e: &BytesStart<'_>) -> PendingAnimalRequest {
+    let PendingVehicleRequest {
+        sub_action,
+        request,
+    } = parse_vehicle_request_start(e);
+    PendingAnimalRequest {
+        sub_action,
+        request: into_animal_request(request),
+    }
+}
+
+/// Completes a pending animal `<request>` with the same rules as the vehicle market.
+fn flush_animal_request(
+    pending: &mut Option<PendingAnimalRequest>,
+    out: &mut Vec<AnimalActionRequest>,
+    file_stem_tx_id: &str,
+    request_idx: &mut usize,
+) {
+    let Some(PendingAnimalRequest {
+        sub_action,
+        mut request,
+    }) = pending.take()
+    else {
+        return;
+    };
+    let Some(sub) = sub_action else {
+        return;
+    };
+    if request.server_id.is_empty() {
+        return;
+    }
+    if request.action_id.is_empty() {
+        request.action_id = if *request_idx == 0 {
+            format!("{}_{file_stem_tx_id}", request.server_id)
+        } else {
+            format!("{}_{file_stem_tx_id}_{request_idx}", request.server_id)
+        };
+    }
+    *request_idx += 1;
+    request.sub_action = sub;
+    out.push(request);
+}
+
 /// Parses an XML file written by Lua into `modSettings/FS25_GlobalMarket/write/`.
 /// `file_stem_tx_id` is extracted from e.g. `transaction_1729512015_1.xml` -> `"1729512015_1"`.
 pub fn parse_incoming_write_xml(
@@ -1357,6 +1668,8 @@ pub fn parse_incoming_write_xml(
     let mut contract_actions = Vec::new();
     let mut vehicle_actions = Vec::new();
     let mut pending_vehicle: Option<PendingVehicleRequest> = None;
+    let mut animal_actions = Vec::new();
+    let mut pending_animal: Option<PendingAnimalRequest> = None;
     let mut entry_idx = 0_usize;
     let mut request_idx = 0_usize;
 
@@ -1368,6 +1681,12 @@ pub fn parse_incoming_write_xml(
                 flush_vehicle_request(
                     &mut pending_vehicle,
                     &mut vehicle_actions,
+                    file_stem_tx_id,
+                    &mut request_idx,
+                );
+                flush_animal_request(
+                    &mut pending_animal,
+                    &mut animal_actions,
                     file_stem_tx_id,
                     &mut request_idx,
                 );
@@ -1635,6 +1954,32 @@ pub fn parse_incoming_write_xml(
                             }
                         }
                     }
+                    "request" if action.as_deref() == Some("animalAction") => {
+                        flush_animal_request(
+                            &mut pending_animal,
+                            &mut animal_actions,
+                            file_stem_tx_id,
+                            &mut request_idx,
+                        );
+                        pending_animal = Some(parse_animal_request_start(e));
+                        if is_empty_element {
+                            flush_animal_request(
+                                &mut pending_animal,
+                                &mut animal_actions,
+                                file_stem_tx_id,
+                                &mut request_idx,
+                            );
+                        }
+                    }
+                    "animals" if action.as_deref() == Some("animalAction") => {
+                        if let Some(p) = pending_animal.as_mut() {
+                            if p.request.animals.is_none() {
+                                let (animals, truncated) = parse_animals_start(e);
+                                p.request.animals = Some(animals);
+                                p.request.extras_truncated = truncated;
+                            }
+                        }
+                    }
                     "config" if action.as_deref() == Some("vehicleAction") => {
                         if let Some(p) = pending_vehicle.as_mut() {
                             if let Some(vehicle) = p.request.vehicle.as_mut() {
@@ -1670,6 +2015,15 @@ pub fn parse_incoming_write_xml(
                 &mut request_idx,
             );
             Ok(IncomingPacket::VehicleActions(vehicle_actions))
+        }
+        Some("animalAction") => {
+            flush_animal_request(
+                &mut pending_animal,
+                &mut animal_actions,
+                file_stem_tx_id,
+                &mut request_idx,
+            );
+            Ok(IncomingPacket::AnimalActions(animal_actions))
         }
         Some("selectMarket") => Ok(IncomingPacket::SelectMarket(profile_id)),
         Some(other) => Ok(IncomingPacket::IgnoredUnknownAction(other.to_string())),

@@ -9,10 +9,15 @@
 //! - `POST /api/v1/contracts/actions`   -> `ContractActionRequest` -> `200 ContractState`
 //! - `GET  /api/v1/vehicles/state`      -> `200 VehicleState` or `304 Not Modified` (`?server_id=...`)
 //! - `POST /api/v1/vehicles/actions`    -> `VehicleActionRequest` -> `200 VehicleState`
+//! - `GET  /api/v1/animals/state`       -> `200 AnimalState` or `304 Not Modified` (`?server_id=...`, `animals.rs`)
+//! - `POST /api/v1/animals/actions`     -> `AnimalActionRequest` -> `200 AnimalState` (`animals.rs`)
 //! - Optional `X-Market-Token` header for private/community/logo keys (absent = official public market).
 //! - Persistent random `X-Client-Id` header so the backend can enforce 16/32 active client slots per key without hardware tracking.
 
+mod animals;
+
 use crate::api::types::{
+    AnimalActionRequest, AnimalStateResponse,
     ContractActionRequest, ContractActionResultDto, ContractSettlementDto, ContractStateResponse,
     FillTypeStatus, LoadedMap, MarketItemDto, MarketStateResponse, OnlineContractDto, OnlineDirectOfferDto,
     normalize_server_env, OnlineVehicleListingDto, ServerHandshake, ServerNotice, ServerSecret,
@@ -64,6 +69,7 @@ pub struct FastApiBackend {
     etag_cache: Mutex<Option<CachedMarketState>>,
     contract_etag_cache: Mutex<Option<CachedContractState>>,
     vehicle_etag_cache: Mutex<Option<CachedVehicleState>>,
+    animal_etag_cache: Mutex<Option<animals::CachedAnimalState>>,
     client: reqwest::Client,
     runtime: tokio::runtime::Runtime,
 }
@@ -99,6 +105,7 @@ impl FastApiBackend {
             etag_cache: Mutex::new(None),
             contract_etag_cache: Mutex::new(None),
             vehicle_etag_cache: Mutex::new(None),
+            animal_etag_cache: Mutex::new(None),
             client,
             runtime,
         })
@@ -180,6 +187,9 @@ impl FastApiBackend {
             *guard = None;
         }
         if let Ok(mut guard) = self.vehicle_etag_cache.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.animal_etag_cache.lock() {
             *guard = None;
         }
     }
@@ -358,6 +368,8 @@ struct WireMetaStatus {
     contracts_supported: bool,
     #[serde(default, alias = "vehiclesSupported")]
     vehicles_supported: bool,
+    #[serde(default, alias = "animalsSupported")]
+    animals_supported: bool,
     /// Parsed leniently via [`ServerNotice::from_wire`], so a malformed notice never fails the handshake.
     #[serde(default)]
     notice: Option<serde_json::Value>,
@@ -1263,6 +1275,7 @@ impl BackendService for FastApiBackend {
                 market_logo_url,
                 contracts_supported: parsed.contracts_supported,
                 vehicles_supported: parsed.vehicles_supported,
+                animals_supported: parsed.animals_supported,
                 notice: parsed.notice.as_ref().and_then(ServerNotice::from_wire),
                 server_env: normalize_server_env(
                     parsed.server_env.as_ref().and_then(|v| v.as_str()),
@@ -1762,6 +1775,22 @@ impl BackendService for FastApiBackend {
         self.store_or_clear_vehicle_etag(Some(server_id.to_string()), etag_opt, &state);
         self.remember_savegame_identity(server_id, state.server_secret.as_ref().or(server_secret));
         Ok(state)
+    }
+
+    fn fetch_animals_state(
+        &self,
+        server_id: Option<&str>,
+        server_secret: Option<&ServerSecret>,
+    ) -> Result<AnimalStateResponse, ApiError> {
+        self.fetch_animals_state_impl(server_id, server_secret)
+    }
+
+    fn submit_animal_action(
+        &self,
+        action: AnimalActionRequest,
+        server_secret: Option<&ServerSecret>,
+    ) -> Result<AnimalStateResponse, ApiError> {
+        self.submit_animal_action_impl(action, server_secret)
     }
 
     fn set_loaded_map(&self, map: Option<LoadedMap>) {

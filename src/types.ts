@@ -92,6 +92,8 @@ export interface BridgeSnapshot {
   openOffersCount: number;
   vehiclesSupported: boolean;
   openVehicleListingsCount: number;
+  animalsSupported: boolean;
+  openAnimalListingsCount: number;
   approvedCount: number;
   pendingCount: number;
   rejectedCount: number;

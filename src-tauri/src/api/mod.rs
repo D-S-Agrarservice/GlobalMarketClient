@@ -5,7 +5,7 @@ pub mod mock;
 pub mod types;
 
 use crate::api::types::{
-    ContractActionRequest, ContractStateResponse, LoadedMap, MarketStateResponse, ServerHandshake,
+    AnimalActionRequest, AnimalStateResponse, ContractActionRequest, ContractStateResponse, LoadedMap, MarketStateResponse, ServerHandshake,
     ServerSecret, TransactionRequest, VehicleActionRequest, VehicleStateResponse,
     WhitelistSyncRequest,
 };
@@ -80,6 +80,18 @@ pub trait BackendService: Send + Sync {
         action: VehicleActionRequest,
         server_secret: Option<&ServerSecret>,
     ) -> Result<VehicleStateResponse, ApiError>;
+    /// `GET /api/v1/animals/state` (Spec Section 3.7). Without `server_id` only the board.
+    fn fetch_animals_state(
+        &self,
+        server_id: Option<&str>,
+        server_secret: Option<&ServerSecret>,
+    ) -> Result<AnimalStateResponse, ApiError>;
+    /// `POST /api/v1/animals/actions` (Spec Section 3.7).
+    fn submit_animal_action(
+        &self,
+        action: AnimalActionRequest,
+        server_secret: Option<&ServerSecret>,
+    ) -> Result<AnimalStateResponse, ApiError>;
     fn fetch_logo_bytes(&self, logo_url: &str) -> Result<Vec<u8>, ApiError>;
     /// Loaded map for the optional `X-Map-*` headers (Spec Section 3.1.1); `None` sends none.
     fn set_loaded_map(&self, _map: Option<LoadedMap>) {}

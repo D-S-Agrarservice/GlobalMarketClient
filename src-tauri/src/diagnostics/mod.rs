@@ -302,6 +302,10 @@ pub fn build_diagnostic_report_with_secrets(
         snapshot.vehicles_supported, snapshot.open_vehicle_listings_count
     ));
     report.push_str(&format!(
+        "animals_bridge: \"supported={}, open_listings={}\"\n",
+        snapshot.animals_supported, snapshot.open_animal_listings_count
+    ));
+    report.push_str(&format!(
         "server_identity: \"{}\"\n",
         if snapshot.server_identity == "rejected" {
             "rejected (savegame identity rejected, contact support)"

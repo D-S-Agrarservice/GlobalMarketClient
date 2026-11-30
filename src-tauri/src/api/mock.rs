@@ -5,10 +5,11 @@
 //! `greatDemand` triggers, buy/sell stock deltas, and `minVersion` force-update warnings)
 //! without requiring a live FastAPI server.
 
+mod animals;
 mod vehicles;
 
 use crate::api::types::{
-    ContractActionRequest, ContractActionResultDto, ContractSettlementDto, ContractStateResponse,
+    AnimalActionRequest, AnimalStateResponse, ContractActionRequest, ContractActionResultDto, ContractSettlementDto, ContractStateResponse,
     ContractSubAction, FillTypeStatus, MarketItemDto, MarketStateResponse, OnlineContractDto,
     OnlineDirectOfferDto, ServerHandshake, ServerNotice, ServerSecret, TransactionRequest,
     TransactionType, VehicleActionRequest, VehicleStateResponse, WhitelistSyncRequest,
@@ -82,6 +83,8 @@ struct MockState {
     next_secret_seq: u64,
     /// Stage 3 used vehicle market (Spec Section 3.6).
     vehicles: vehicles::MockVehicleMarket,
+    /// Stage 4 animal market (Spec Section 3.7).
+    animals: animals::MockAnimalMarket,
 }
 
 impl Default for MockState {
@@ -180,6 +183,7 @@ impl Default for MockState {
             server_identities: BTreeMap::new(),
             next_secret_seq: 0,
             vehicles: vehicles::MockVehicleMarket::default(),
+            animals: animals::MockAnimalMarket::default(),
         }
     }
 }
@@ -811,6 +815,7 @@ impl BackendService for LocalMockBackend {
             market_logo_url,
             contracts_supported: guard.simulated_contracts_supported,
             vehicles_supported: guard.vehicles.supported,
+            animals_supported: guard.animals.supported,
             notice: guard.simulated_notice.clone(),
             server_env: None,
         })
@@ -1068,6 +1073,71 @@ impl BackendService for LocalMockBackend {
         }
         let issued = Self::authenticate_or_register_locked(&mut guard, &server_id, server_secret)?;
         let mut state = guard.vehicles.apply_action(now_unix_secs(), action);
+        state.server_secret = issued;
+        Ok(state)
+    }
+
+    fn fetch_animals_state(
+        &self,
+        server_id: Option<&str>,
+        server_secret: Option<&ServerSecret>,
+    ) -> Result<AnimalStateResponse, ApiError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ApiError::Internal("Mock mutex poisoned".to_string()))?;
+        if guard.simulate_offline {
+            return Err(ApiError::Network(
+                "Simulated connection outage (Mock mode)".to_string(),
+            ));
+        }
+        if !guard.animals.supported {
+            return Err(ApiError::NotSupported(
+                "Animal market disabled in Mock mode".to_string(),
+            ));
+        }
+        // Same savegame registry as contracts and vehicles: unknown savegames get the board only.
+        let mut own = None;
+        if let Some(sid) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let key = sid.to_ascii_lowercase();
+            if let Some(identity) = guard.server_identities.get_mut(&key) {
+                if server_secret != Some(&identity.secret) {
+                    return Err(ApiError::ServerSecretInvalid);
+                }
+                identity.confirmed = true;
+                own = Some(key);
+            }
+        }
+        Ok(Self::animals_snapshot_locked(&mut guard, own.as_deref()))
+    }
+
+    fn submit_animal_action(
+        &self,
+        action: AnimalActionRequest,
+        server_secret: Option<&ServerSecret>,
+    ) -> Result<AnimalStateResponse, ApiError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ApiError::Internal("Mock mutex poisoned".to_string()))?;
+        if guard.simulate_offline {
+            return Err(ApiError::Network(
+                "Simulated connection outage (Mock mode)".to_string(),
+            ));
+        }
+        if !guard.animals.supported {
+            return Err(ApiError::NotSupported(
+                "Animal market disabled in Mock mode".to_string(),
+            ));
+        }
+        let server_id = action.server_id.trim().to_string();
+        if action.action_id.trim().is_empty() || server_id.is_empty() {
+            return Err(ApiError::Validation(
+                "action_id and server_id are required".to_string(),
+            ));
+        }
+        let issued = Self::authenticate_or_register_locked(&mut guard, &server_id, server_secret)?;
+        let mut state = guard.animals.apply_action(now_unix_secs(), action);
         state.server_secret = issued;
         Ok(state)
     }

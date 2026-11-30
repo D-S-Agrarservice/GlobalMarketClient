@@ -593,6 +593,8 @@ fn diagnostic_report_redacts_usernames_and_market_tokens() {
         open_offers_count: 3,
         vehicles_supported: true,
         open_vehicle_listings_count: 4,
+        animals_supported: true,
+        open_animal_listings_count: 3,
         approved_count: 10,
         pending_count: 2,
         rejected_count: 0,
@@ -648,6 +650,7 @@ fn diagnostic_report_redacts_usernames_and_market_tokens() {
     assert!(report.contains("connection_state: \"ONLINE (min_exe_version=0.9.9, latest_exe_version=0.9.20)\""));
     assert!(report.contains("contracts_bridge: \"supported=true, open_contracts=2, open_offers=3\""));
     assert!(report.contains("vehicles_bridge: \"supported=true, open_listings=4\""));
+    assert!(report.contains("animals_bridge: \"supported=true, open_listings=3\""));
     assert!(report.contains("client_slot_prefix: \"a3f901…\""));
     assert!(report.contains("lifebit_seq=7"));
     assert!(report.contains("configured (redacted)"));
@@ -3535,6 +3538,7 @@ fn heartbeat_xml_writes_server_notice_and_offline_reason() {
                 server_notice: notice,
                 offline_reason: reason,
                 vehicles_supported: false,
+                animals_supported: false,
             },
         )
         .unwrap();
@@ -5643,4 +5647,494 @@ fn map_and_savegame_identity_go_with_every_request() {
     assert_eq!(seen[3].server_id, None);
     assert!(seen[3].server_secrets.is_empty());
     assert_eq!(seen[4], SeenContentHeaders { request_line: seen[4].request_line.clone(), ..Default::default() });
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4 animal market (`animalAction` / `animalData`, Spec Section 3.7)
+// ---------------------------------------------------------------------------
+
+use globalmarket_client_lib::api::types::{
+    AnimalActionRequest, AnimalActionResultDto, AnimalSettlementDto, AnimalStateResponse,
+    AnimalSubAction, AnimalsDto, OnlineAnimalListingDto,
+};
+use globalmarket_client_lib::bridge::xml::{
+    write_animal_data_xml, write_animal_data_xml_with_identity, write_animal_results_xml,
+    MAX_RETAINED_ANIMAL_SYNC_FILES,
+};
+
+fn horse() -> AnimalsDto {
+    AnimalsDto {
+        sub_type: "HORSE_GRAY".to_string(),
+        animal_type: "HORSE".to_string(),
+        num_animals: 1,
+        age: 38,
+        health: 96,
+        reproduction: 0,
+        extra: std::collections::BTreeMap::from([
+            ("fitness".to_string(), "82".to_string()),
+            ("name".to_string(), "Blitz & Co".to_string()),
+        ]),
+    }
+}
+
+fn animal_create_request(action_id: &str) -> AnimalActionRequest {
+    AnimalActionRequest {
+        sub_action: AnimalSubAction::CreateListing,
+        action_id: action_id.to_string(),
+        server_id: IDENTITY_SERVER_ID.to_string(),
+        farm_id: Some(1),
+        farm_name: Some("Hof Meier".to_string()),
+        remote_id: None,
+        create_action_id: None,
+        sale_mode: Some("FIXED".to_string()),
+        price_factor: Some(1.15),
+        duration_hours: Some(72),
+        settlement_ids: None,
+        animals: Some(horse()),
+        extras_truncated: false,
+        server_secret: None,
+    }
+}
+
+/// Writes an `animalAction_*.xml` like the mod and waits until the client answered it.
+fn send_animal_xml(
+    bridge_root: &std::path::Path,
+    seq: u32,
+    requests: &str,
+    answered: &dyn Fn(&str) -> bool,
+) -> String {
+    let write_dir = bridge_root.join("write");
+    let read_dir = bridge_root.join("read");
+    let tmp = write_dir.join(format!("animalAction_20261130_120000_{seq}.tmp"));
+    fs::write(
+        &tmp,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>\n<gmDataSync action=\"animalAction\">\n{requests}\n</gmDataSync>"
+        ),
+    )
+    .unwrap();
+    fs::rename(&tmp, tmp.with_extension("xml")).unwrap();
+    for _ in 0..200 {
+        let joined = read_sync_xmls(&read_dir, "gmAnimalSync_").join("\n");
+        if fs::read_dir(&write_dir).unwrap().flatten().count() == 0 && answered(&joined) {
+            return joined;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "animal action {seq} was not answered, read/: {:?}",
+        read_sync_xmls(&read_dir, "gmAnimalSync_")
+    );
+}
+
+#[test]
+fn stage4_animal_action_xml_parsing_with_breed_extras() {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<gmDataSync action="animalAction">
+    <request subAction="CREATE_LISTING" actionId="a_1" serverId="{IDENTITY_SERVER_ID}" serverSecret="Jx3kQ8w" farmId="1" farmName="Hof Meier" saleMode="fixed" priceFactor="1,15" durationHours="72">
+        <animals subType="HORSE_GRAY" type="HORSE" numAnimals="1" age="38" health="96" reproduction="0" name="Blitz" fitness="82" riding="64" dirt="10" />
+    </request>
+    <request subAction="CANCEL_LISTING" serverId="{IDENTITY_SERVER_ID}" createActionId="a_0" />
+    <request subAction="ACK_SETTLEMENT" actionId="a_3" serverId="{IDENTITY_SERVER_ID}" settlementIds="as_1,as_2" />
+    <request subAction="NOT_A_THING" actionId="a_4" serverId="{IDENTITY_SERVER_ID}" />
+</gmDataSync>"#
+    );
+    let IncomingPacket::AnimalActions(actions) = parse_incoming_write_xml(&xml, "20261130_1").unwrap() else {
+        panic!("expected animal actions");
+    };
+    assert_eq!(actions.len(), 3, "an unknown sub-action is dropped");
+    let create = &actions[0];
+    assert_eq!(create.sub_action, AnimalSubAction::CreateListing);
+    assert_eq!(create.sale_mode.as_deref(), Some("FIXED"));
+    assert_eq!(create.price_factor, Some(1.15));
+    assert_eq!(create.server_secret, Some(secret("Jx3kQ8w")));
+    let animals = create.animals.as_ref().unwrap();
+    assert_eq!((animals.sub_type.as_str(), animals.animal_type.as_str()), ("HORSE_GRAY", "HORSE"));
+    assert_eq!((animals.num_animals, animals.age, animals.health, animals.reproduction), (1, 38, 96, 0));
+    assert_eq!(animals.extra.len(), 4);
+    assert_eq!(animals.extra["name"], "Blitz");
+    assert_eq!(create.local_rejection_reason(), None);
+    assert_eq!(actions[1].action_id, format!("{IDENTITY_SERVER_ID}_20261130_1_1"), "a missing actionId is derived");
+    assert_eq!(actions[1].create_action_id.as_deref(), Some("a_0"));
+    assert_eq!(actions[2].settlement_ids.as_deref(), Some("as_1,as_2"));
+
+    // The limits of Spec Section 3.7 are checked before anything is sent.
+    let with = |attrs: &str| {
+        let xml = format!(
+            "<gmDataSync action=\"animalAction\"><request subAction=\"CREATE_LISTING\" actionId=\"x\" serverId=\"{IDENTITY_SERVER_ID}\"><animals {attrs} /></request></gmDataSync>"
+        );
+        let IncomingPacket::AnimalActions(mut a) = parse_incoming_write_xml(&xml, "x").unwrap() else {
+            panic!("expected animal actions");
+        };
+        a.remove(0).local_rejection_reason()
+    };
+    let base = "subType=\"COW_HOLSTEIN\" type=\"COW\" numAnimals=\"8\" age=\"26\" health=\"100\" reproduction=\"45\"";
+    assert_eq!(with(base), None);
+    assert_eq!(with(&format!("{base} FS25_MyPack_value=\"x\"")), None, "pack and mod values pass");
+    let too_many: String = (0..17).map(|i| format!(" v{i}=\"{i}\"")).collect();
+    assert_eq!(with(&format!("{base}{too_many}")), Some("INVALID_REQUEST"), "more than 16 extras");
+    assert_eq!(with(&format!("{base} note=\"{}\"", "x".repeat(129))), Some("INVALID_REQUEST"));
+    assert_eq!(with(&base.replace("COW_HOLSTEIN", "cow_holstein")), Some("INVALID_REQUEST"));
+    assert_eq!(with(&base.replace("numAnimals=\"8\"", "numAnimals=\"251\"")), Some("INVALID_REQUEST"));
+    assert_eq!(with(&base.replace("numAnimals=\"8\"", "numAnimals=\"0\"")), Some("INVALID_REQUEST"));
+    assert_eq!(with(&base.replace("age=\"26\"", "age=\"61\"")), Some("INVALID_REQUEST"));
+    assert_eq!(with(&base.replace("health=\"100\"", "health=\"101\"")), Some("INVALID_REQUEST"));
+    assert_eq!(with(&base.replace(" type=\"COW\"", "")), Some("INVALID_REQUEST"));
+    let no_animals = format!(
+        "<gmDataSync action=\"animalAction\"><request subAction=\"CREATE_LISTING\" actionId=\"x\" serverId=\"{IDENTITY_SERVER_ID}\" /></gmDataSync>"
+    );
+    let IncomingPacket::AnimalActions(a) = parse_incoming_write_xml(&no_animals, "x").unwrap() else {
+        panic!("expected animal actions");
+    };
+    assert_eq!(a[0].local_rejection_reason(), Some("INVALID_REQUEST"));
+}
+
+#[test]
+fn stage4_animal_sync_xml_masks_ids_and_keeps_its_own_file_class() {
+    let dir = env::temp_dir().join(format!("fs25_gm_animalsync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let (read_dir, staging) = (dir.join("read"), dir.join(".staging"));
+    fs::create_dir_all(&read_dir).unwrap();
+
+    let mut horse_with_odd_extras = horse();
+    horse_with_odd_extras.extra.insert("bad name".to_string(), "x".to_string());
+    horse_with_odd_extras.extra.insert("numAnimals".to_string(), "999".to_string());
+    let state = AnimalStateResponse {
+        updated_at: 1,
+        listings: vec![OnlineAnimalListingDto {
+            remote_id: "a_401".to_string(),
+            create_action_id: String::new(),
+            sale_mode: String::new(),
+            seller_server_id: String::new(),
+            seller_farm_id: 2,
+            seller_name: "Nordhof".to_string(),
+            price_factor: 1.2,
+            remaining_seconds: 172_800,
+            status: String::new(),
+            animals: horse_with_odd_extras,
+        }],
+        action_results: vec![AnimalActionResultDto {
+            action_id: "a_2".to_string(),
+            sub_action: "CANCEL_LISTING".to_string(),
+            status: "ACCEPTED".to_string(),
+            reason: String::new(),
+            remote_id: "a_399".to_string(),
+            create_action_id: "a_0".to_string(),
+            remaining_seconds: 0,
+            animals: Some(horse()),
+        }],
+        settlements: vec![AnimalSettlementDto {
+            settlement_id: "as_51".to_string(),
+            settlement_type: "LISTING_SOLD".to_string(),
+            target_server_id: IDENTITY_SERVER_ID.to_string(),
+            target_farm_id: 1,
+            remote_id: "a_388".to_string(),
+            create_action_id: "a_0".to_string(),
+            buy_action_id: String::new(),
+            price_factor: 1.10,
+            buyer_name: "Südhof".to_string(),
+            seller_name: String::new(),
+            animals: None,
+        }],
+        server_secret: None,
+    };
+    let path = write_animal_data_xml_with_identity(
+        &staging,
+        &read_dir,
+        &state,
+        Some((IDENTITY_SERVER_ID, &secret("issued-1"))),
+    )
+    .unwrap();
+    assert!(path.file_name().unwrap().to_str().unwrap().starts_with("gmAnimalSync_"));
+    let xml = fs::read_to_string(&path).unwrap();
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>\n<gmDataSync action=\"animalData\">"));
+    assert!(xml.contains(&format!("<serverIdentity serverId=\"{IDENTITY_SERVER_ID}\" serverSecret=\"issued-1\" />")));
+    assert!(xml.contains("<listing remoteId=\"a_401\" createActionId=\"\" saleMode=\"FIXED\" sellerServerId=\"\" sellerFarmId=\"2\" sellerName=\"Nordhof\" priceFactor=\"1.2\" remainingSeconds=\"172800\" status=\"OPEN\">"));
+    assert!(xml.contains("<animals subType=\"HORSE_GRAY\" type=\"HORSE\" numAnimals=\"1\" age=\"38\" health=\"96\" reproduction=\"0\" fitness=\"82\" name=\"Blitz &amp; Co\" />"));
+    assert!(!xml.contains("bad name") && !xml.contains("999"), "invalid or reserved extras are never written");
+    assert!(xml.contains("<result actionId=\"a_2\" subAction=\"CANCEL_LISTING\" status=\"ACCEPTED\" reason=\"\" remoteId=\"a_399\" createActionId=\"a_0\" remainingSeconds=\"0\">"));
+    assert!(xml.contains("<settlement settlementId=\"as_51\" type=\"LISTING_SOLD\""));
+    assert!(xml.contains("priceFactor=\"1.1\" buyerName=\"Südhof\" sellerName=\"\" />"));
+    assert!(!xml.contains('\u{feff}'));
+
+    // Results only: no `<listings>`, so the mod keeps its board.
+    let results = write_animal_results_xml(&staging, &read_dir, &state.action_results).unwrap();
+    let results_xml = fs::read_to_string(results).unwrap();
+    assert!(results_xml.contains("<actionResults>") && !results_xml.contains("<listings"));
+
+    // Own retention class: market snapshot pruning never touches animal files.
+    for _ in 0..(MAX_RETAINED_ANIMAL_SYNC_FILES + 5) {
+        write_animal_data_xml(&staging, &read_dir, &AnimalStateResponse::default()).unwrap();
+    }
+    prune_market_data_xmls(&read_dir, 0);
+    assert_eq!(read_sync_xmls(&read_dir, "gmAnimalSync_").len(), MAX_RETAINED_ANIMAL_SYNC_FILES);
+    cleanup_bridge_transfer_files(&read_dir, &staging);
+    assert!(read_sync_xmls(&read_dir, "gmAnimalSync_").is_empty());
+
+    // Heartbeat flag only while connected.
+    let online = dir.join("globalMarketOnline.xml");
+    for (connected, flag, expected) in [(true, true, true), (false, true, false), (true, false, false)] {
+        write_heartbeat_xml_with_extras(
+            &staging,
+            &online,
+            connected,
+            "0.9.19",
+            "0.9.10",
+            None,
+            None,
+            true,
+            HeartbeatExtras {
+                animals_supported: flag,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hb = fs::read_to_string(&online).unwrap();
+        assert_eq!(hb.contains("animalsSupported=\"true\""), expected, "{connected} {flag}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stage4_fastapi_maps_animal_json_both_ways() {
+    let state_json = r#"{"updated_at":5,"server_secret":"issued-1",
+        "listings":[{"remote_id":"a_401","create_action_id":"","sale_mode":"FIXED","seller_server_id":"","seller_farm_id":2,"seller_name":"Nordhof","price_factor":1.2,"remaining_seconds":172800,"status":"OPEN",
+            "animals":{"sub_type":"COW_HOLSTEIN","type":"COW","num_animals":8,"age":26,"health":100,"reproduction":45,"extra":{"fitness":80,"name":"Berta","nested":{"x":1}}}},
+            {"remote_id":"a_402","create_action_id":"","sale_mode":"FIXED","seller_server_id":"","seller_farm_id":1,"seller_name":"X","price_factor":1.0,"remaining_seconds":1,"status":"OPEN","animals":null}],
+        "action_results":[{"action_id":"a3f901c48b2e7d10_17000_1","sub_action":"CREATE_LISTING","status":"ACCEPTED","reason":"","remote_id":"a_405","create_action_id":"a3f901c48b2e7d10_17000_1","remaining_seconds":259200,"animals":null}],
+        "settlements":[{"settlement_id":"as_52","type":"LISTING_BOUGHT","target_server_id":"a3f901c48b2e7d10","target_farm_id":2,"remote_id":"a_401","create_action_id":"","buy_action_id":"a3f901c48b2e7d10_17000_2","price_factor":1.2,"buyer_name":"","seller_name":"Nordhof",
+            "animals":{"sub_type":"COW_HOLSTEIN","type":"COW","num_animals":8,"age":26,"health":100,"reproduction":45}}]}"#;
+    let (url, handle) = spawn_scripted_server(vec![
+        ("200 OK", "ETag: \"a1\"\r\n", state_json.to_string()),
+        ("304 Not Modified", "", String::new()),
+        ("404 Not Found", "", r#"{"detail":"Not Found"}"#.to_string()),
+    ]);
+    let api = FastApiBackend::new(url, None, "a1b2c3d4e5f60718".to_string()).unwrap();
+
+    let mut req = animal_create_request("a3f901c48b2e7d10_17000_1");
+    req.server_secret = Some(secret("from-the-mod"));
+    let state = api.submit_animal_action(req, None).unwrap();
+    assert_eq!(state.server_secret, Some(secret("issued-1")));
+    assert_eq!(state.listings.len(), 1, "listings without animals are dropped");
+    let listing = &state.listings[0];
+    assert_eq!((listing.seller_server_id.as_str(), listing.create_action_id.as_str()), ("", ""));
+    assert_eq!(listing.animals.num_animals, 8);
+    assert_eq!(listing.animals.extra.get("fitness").map(String::as_str), Some("80"), "numbers become text");
+    assert!(!listing.animals.extra.contains_key("nested"), "objects are dropped");
+    assert_eq!(state.settlements[0].animals.as_ref().unwrap().extra.len(), 0);
+    assert_eq!(state.settlements[0].buy_action_id, "a3f901c48b2e7d10_17000_2");
+
+    let polled = api
+        .fetch_animals_state(Some(IDENTITY_SERVER_ID), Some(&secret("issued-1")))
+        .unwrap();
+    assert_eq!(polled.listings.len(), 1);
+    assert!(polled.server_secret.is_none(), "a 304 never repeats an issued secret");
+    assert!(matches!(api.fetch_animals_state(None, None), Err(ApiError::NotSupported(_))));
+
+    let seen = handle.join().unwrap();
+    let (post_head, post_body) = seen[0].split_once("\n\n").unwrap();
+    assert!(post_head.starts_with("POST /api/v1/animals/actions "));
+    assert!(!seen[0].contains("from-the-mod"), "the mod's secret is only sent as a header");
+    let body: serde_json::Value = serde_json::from_str(post_body).unwrap();
+    assert_eq!(body["sub_action"], "CREATE_LISTING");
+    assert_eq!(body["price_factor"], 1.15);
+    assert!(body.get("vehicle").is_none());
+    let animals = &body["animals"];
+    assert_eq!(animals["sub_type"], "HORSE_GRAY");
+    assert_eq!(animals["type"], "HORSE");
+    assert_eq!(animals["num_animals"], 1);
+    assert_eq!(animals["extra"], serde_json::json!({"fitness": "82", "name": "Blitz & Co"}));
+    assert!(seen[1].starts_with(&format!("GET /api/v1/animals/state?server_id={IDENTITY_SERVER_ID} ")));
+    assert!(seen[1].to_ascii_lowercase().contains("if-none-match: \"a1\""));
+    assert!(seen[2].starts_with("GET /api/v1/animals/state "));
+}
+
+#[test]
+fn stage4_mock_animal_market_follows_the_backend_rules() {
+    let mock = LocalMockBackend::new();
+    let hs = mock.check_status().unwrap();
+    assert!(hs.animals_supported);
+    let board = mock.fetch_animals_state(None, None).unwrap();
+    assert!(board.listings.len() >= 2);
+    assert!(board.listings.iter().all(|l| l.seller_server_id.is_empty() && l.create_action_id.is_empty()));
+
+    let created = mock.submit_animal_action(animal_create_request("m_1"), None).unwrap();
+    let issued = created.server_secret.clone().expect("first action registers the savegame");
+    let res = created.action_results.iter().find(|r| r.action_id == "m_1").unwrap();
+    assert_eq!(res.status, "ACCEPTED");
+    let own = created.listings.iter().find(|l| l.remote_id == res.remote_id).unwrap();
+    assert_eq!(own.seller_server_id, IDENTITY_SERVER_ID);
+    assert_eq!(own.animals.extra["name"], "Blitz & Co");
+
+    // Out of the 0.80..2.00 range, buying the own listing, and an idempotent replay.
+    let mut cheap = animal_create_request("m_2");
+    cheap.price_factor = Some(0.75);
+    let state = mock.submit_animal_action(cheap, Some(&issued)).unwrap();
+    assert_eq!(state.action_results.iter().find(|r| r.action_id == "m_2").unwrap().reason, "INVALID_REQUEST");
+    let buy_own = AnimalActionRequest {
+        sub_action: AnimalSubAction::BuyListing,
+        remote_id: Some(res.remote_id.clone()),
+        animals: None,
+        ..animal_create_request("m_3")
+    };
+    let state = mock.submit_animal_action(buy_own, Some(&issued)).unwrap();
+    assert_eq!(state.action_results.iter().find(|r| r.action_id == "m_3").unwrap().reason, "OWN_LISTING");
+    let replay = mock.submit_animal_action(animal_create_request("m_1"), Some(&issued)).unwrap();
+    assert_eq!(replay.listings.iter().filter(|l| l.seller_server_id == IDENTITY_SERVER_ID).count(), 1);
+
+    // Expiry returns the herd with LISTING_EXPIRED; ACK removes the settlement.
+    mock.expire_all_animal_listings();
+    let state = mock.fetch_animals_state(Some(IDENTITY_SERVER_ID), Some(&issued)).unwrap();
+    let expired = state.settlements.iter().find(|s| s.settlement_type == "LISTING_EXPIRED").unwrap();
+    assert!(expired.settlement_id.starts_with("as_"));
+    assert_eq!(expired.animals.as_ref().unwrap().sub_type, "HORSE_GRAY");
+    let ack = AnimalActionRequest {
+        sub_action: AnimalSubAction::AckSettlement,
+        settlement_ids: Some(expired.settlement_id.clone()),
+        animals: None,
+        ..animal_create_request("m_4")
+    };
+    let state = mock.submit_animal_action(ack, Some(&issued)).unwrap();
+    assert!(state.settlements.iter().all(|s| s.settlement_type != "LISTING_EXPIRED"));
+
+    assert!(matches!(
+        mock.fetch_animals_state(Some(IDENTITY_SERVER_ID), Some(&secret("wrong"))),
+        Err(ApiError::ServerSecretInvalid)
+    ));
+    mock.set_simulated_animals_supported(false);
+    assert!(!mock.check_status().unwrap().animals_supported);
+    assert!(matches!(mock.fetch_animals_state(None, None), Err(ApiError::NotSupported(_))));
+}
+
+#[test]
+fn stage4_end_to_end_animal_bridge_with_mock_backend() {
+    let (test_dir, config_file, bridge_root) = identity_test_profile(
+        "animals",
+        AppConfig {
+            backend_mode: BackendMode::Mock,
+            ..AppConfig::default()
+        },
+    );
+    let read_dir = bridge_root.join("read");
+    let mgr = BridgeManager::new(config_file, None);
+    wait_for_heartbeat_flag(&bridge_root, "animalsSupported=\"true\"");
+    thread::sleep(Duration::from_millis(800));
+    assert!(
+        read_sync_xmls(&read_dir, "gmAnimalSync_").is_empty(),
+        "a board without identity must not reach the mod"
+    );
+    let snap = mgr.get_snapshot();
+    assert!(snap.animals_supported);
+    assert!(snap.open_animal_listings_count >= 2, "the UI still counts the board");
+
+    let req = |attrs: &str| format!("    <request serverId=\"{IDENTITY_SERVER_ID}\" {attrs} />");
+
+    // Registration through the animal board: secret and full board reach the mod.
+    let xml = send_animal_xml(
+        &bridge_root,
+        1,
+        &req("subAction=\"REQUEST_SYNC\" actionId=\"t_1\" serverSecret=\"\""),
+        &|xml| xml.contains("<serverIdentity ") && xml.contains("<listings>"),
+    );
+    let issued = extract_attr(&xml, "serverIdentity", "serverSecret").expect("secret");
+    assert!(xml.contains("<listing remoteId=\"mock_a_1\" createActionId=\"\" saleMode=\"FIXED\" sellerServerId=\"\""));
+    assert!(xml.contains("subType=\"HORSE_GRAY\"") && xml.contains("name=\"Blitz\""));
+
+    // CREATE_LISTING with a horse and its extra values.
+    clear_dir(&read_dir);
+    let xml = send_animal_xml(
+        &bridge_root,
+        2,
+        &format!(
+            "    <request subAction=\"CREATE_LISTING\" actionId=\"t_2\" serverId=\"{IDENTITY_SERVER_ID}\" serverSecret=\"{issued}\" farmId=\"1\" farmName=\"Hof Meier\" saleMode=\"FIXED\" priceFactor=\"1.15\" durationHours=\"72\">\n        <animals subType=\"HORSE_BAY\" type=\"HORSE\" numAnimals=\"1\" age=\"40\" health=\"90\" reproduction=\"0\" name=\"Sturm\" fitness=\"70\" />\n    </request>"
+        ),
+        &|xml| xml.contains("actionId=\"t_2\""),
+    );
+    assert!(xml.contains("<result actionId=\"t_2\" subAction=\"CREATE_LISTING\" status=\"ACCEPTED\" reason=\"\""));
+    assert!(xml.contains(&format!("createActionId=\"t_2\" saleMode=\"FIXED\" sellerServerId=\"{IDENTITY_SERVER_ID}\"")));
+    assert!(xml.contains("subType=\"HORSE_BAY\" type=\"HORSE\" numAnimals=\"1\" age=\"40\" health=\"90\" reproduction=\"0\" fitness=\"70\" name=\"Sturm\""));
+    assert!(!xml.contains("<serverIdentity"), "the mod sent the secret itself");
+
+    // BUY_LISTING of a foreign herd: result and a LISTING_BOUGHT settlement with the animals.
+    clear_dir(&read_dir);
+    let xml = send_animal_xml(
+        &bridge_root,
+        3,
+        &req(&format!("subAction=\"BUY_LISTING\" actionId=\"t_3\" serverSecret=\"{issued}\" farmId=\"2\" remoteId=\"mock_a_1\"")),
+        &|xml| xml.contains("actionId=\"t_3\""),
+    );
+    assert!(xml.contains("<result actionId=\"t_3\" subAction=\"BUY_LISTING\" status=\"ACCEPTED\""));
+    assert!(xml.contains("type=\"LISTING_BOUGHT\"") && xml.contains("buyActionId=\"t_3\""));
+    let settlement_id = extract_attr(&xml, "settlement", "settlementId").unwrap();
+    assert!(settlement_id.starts_with("as_"));
+
+    // ACK_SETTLEMENT plus REQUEST_SYNC; and a broken herd rejected locally.
+    clear_dir(&read_dir);
+    send_animal_xml(
+        &bridge_root,
+        4,
+        &format!(
+            "{}\n{}\n    <request subAction=\"CREATE_LISTING\" actionId=\"t_6\" serverId=\"{IDENTITY_SERVER_ID}\" serverSecret=\"{issued}\" farmId=\"1\" priceFactor=\"1.0\" durationHours=\"24\"><animals subType=\"COW\" type=\"COW\" numAnimals=\"300\" age=\"10\" health=\"100\" reproduction=\"0\" /></request>",
+            req(&format!("subAction=\"ACK_SETTLEMENT\" actionId=\"t_4\" serverSecret=\"{issued}\" settlementIds=\"{settlement_id}\"")),
+            req(&format!("subAction=\"REQUEST_SYNC\" actionId=\"t_5\" serverSecret=\"{issued}\""))
+        ),
+        &|xml| xml.contains("actionId=\"t_6\"") && xml.matches("<listings>").count() >= 1,
+    );
+    let all = read_sync_xmls(&read_dir, "gmAnimalSync_").join("\n");
+    assert!(all.contains("<result actionId=\"t_6\" subAction=\"CREATE_LISTING\" status=\"REJECTED\" reason=\"INVALID_REQUEST\" remoteId=\"\" createActionId=\"t_6\""));
+    let last_board = read_sync_xmls(&read_dir, "gmAnimalSync_")
+        .into_iter()
+        .rev()
+        .find(|x| x.contains("<listings>"))
+        .unwrap();
+    assert!(!last_board.contains(&settlement_id));
+
+    let logs = mgr.get_logs();
+    assert!(logs.iter().any(|l| l.key.as_deref() == Some("logAnimalActionSent")));
+    assert!(logs.iter().any(|l| l.key.as_deref() == Some("logAnimalActionRejected")));
+    assert!(logs.iter().any(|l| l.key.as_deref() == Some("logAnimalSettlementSynced")));
+    assert!(mgr
+        .generate_diagnostic_report()
+        .contains("animals_bridge: \"supported=true"));
+
+    mgr.shutdown();
+    assert!(read_sync_xmls(&read_dir, "gmAnimalSync_").is_empty());
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+#[test]
+fn stage4_animal_actions_without_backend_support_are_rejected_for_the_mod() {
+    // The identity test backend speaks API 2.8.0: no animal market.
+    let (url, requests, stop, handle) = spawn_identity_server("good-secret", true);
+    let (test_dir, config_file, bridge_root) = identity_test_profile(
+        "noanimals",
+        AppConfig {
+            backend_mode: BackendMode::Live,
+            backend_url: url,
+            ..AppConfig::default()
+        },
+    );
+    let mgr = BridgeManager::new(config_file, None);
+    wait_for_contracts(&bridge_root);
+    let heartbeat = fs::read_to_string(bridge_root.join("globalMarketOnline.xml")).unwrap();
+    assert!(!heartbeat.contains("animalsSupported"));
+
+    let xml = send_animal_xml(
+        &bridge_root,
+        1,
+        &format!(
+            "    <request subAction=\"CREATE_LISTING\" actionId=\"n_1\" serverId=\"{IDENTITY_SERVER_ID}\" farmId=\"1\" priceFactor=\"1.0\" durationHours=\"24\"><animals subType=\"COW_HOLSTEIN\" type=\"COW\" numAnimals=\"2\" age=\"20\" health=\"100\" reproduction=\"0\" /></request>\n    <request subAction=\"REQUEST_SYNC\" actionId=\"n_2\" serverId=\"{IDENTITY_SERVER_ID}\" />"
+        ),
+        &|xml| xml.contains("actionId=\"n_1\""),
+    );
+    assert!(xml.contains("<result actionId=\"n_1\" subAction=\"CREATE_LISTING\" status=\"REJECTED\" reason=\"ANIMALS_NOT_SUPPORTED\""));
+    assert!(!xml.contains("actionId=\"n_2\""), "silent actions are not answered");
+    assert!(!xml.contains("<listings"), "must not clear the mod's board");
+    assert!(!requests.lock().unwrap().iter().any(|r| r.contains("/animals/")));
+
+    mgr.shutdown();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    let _ = fs::remove_dir_all(&test_dir);
 }

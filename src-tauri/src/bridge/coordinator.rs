@@ -9,7 +9,7 @@ use crate::api::mock::LocalMockBackend;
 use crate::api::types::{
     ContractActionRequest, ContractActionResultDto, ContractStateResponse, ContractSubAction,
     FillTypeStatus, MarketItemDto, ServerHandshake, ServerNotice, ServerSecret,
-    VehicleActionRequest, VehicleStateResponse,
+    VehicleActionRequest, VehicleStateResponse, AnimalActionRequest, AnimalStateResponse,
 };
 use crate::api::{ApiError, BackendService};
 use crate::bridge::dds::{
@@ -28,7 +28,7 @@ use crate::bridge::xml::{
     cleanup_bridge_runtime_files, cleanup_bridge_transfer_files, has_unread_contract_sync_xml,
     is_version_sufficient, parse_incoming_write_xml, parse_mod_info_map, prune_contract_sync_xmls,
     prune_market_data_xmls, write_contract_data_xml, write_contract_data_xml_with_identity,
-    prune_vehicle_sync_xmls, read_mod_info_raw, write_contract_results_xml,
+    prune_animal_sync_xmls, prune_vehicle_sync_xmls, read_mod_info_raw, write_contract_results_xml,
     write_heartbeat_xml_with_extras,
     write_market_data_xml_with_branding, HeartbeatBranding, HeartbeatExtras,
     HeartbeatMarketProfile, HeartbeatMarketProfiles, HeartbeatNotice, IncomingPacket,
@@ -50,7 +50,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
+mod animals;
 mod vehicles;
+
+use animals::{
+    apply_and_write_animal_state, log_animal_action_outcome, synthesize_rejected_animal_actions,
+    AnimalBoardSync, ANIMALS_NOT_SUPPORTED_REASON,
+};
 
 use vehicles::{
     apply_and_write_vehicle_state, log_vehicle_action_outcome,
@@ -146,6 +152,9 @@ pub struct BridgeSnapshot {
     /// Stage 3 used vehicle market available (`vehicles_supported`, Spec Section 3.6).
     pub vehicles_supported: bool,
     pub open_vehicle_listings_count: usize,
+    /// Stage 4 animal market available (`animals_supported`, Spec Section 3.7).
+    pub animals_supported: bool,
+    pub open_animal_listings_count: usize,
     pub approved_count: usize,
     pub pending_count: usize,
     pub rejected_count: usize,
@@ -309,6 +318,8 @@ impl BridgeManager {
             open_offers_count: 0,
             vehicles_supported: false,
             open_vehicle_listings_count: 0,
+            animals_supported: false,
+            open_animal_listings_count: 0,
             approved_count: 0,
             pending_count: 0,
             rejected_count: 0,
@@ -1240,6 +1251,13 @@ impl BridgeManager {
             [("summary", vehicle_summary.clone())],
             format!("Simulation: Triggered used vehicle market event ({vehicle_summary})."),
         );
+        let animal_summary = self.mock_backend.simulate_animal_activity();
+        self.push_i18n_log(
+            LogLevel::Success,
+            "logMockAnimalSim",
+            [("summary", animal_summary.clone())],
+            format!("Simulation: Triggered animal market event ({animal_summary})."),
+        );
         self.nudge_signal(WorkerSignal::ForceSyncNow);
         Some(summary)
     }
@@ -1449,6 +1467,8 @@ impl BridgeManager {
                 snap.contracts_supported = false;
                 snap.vehicles_supported = false;
                 snap.open_vehicle_listings_count = 0;
+                snap.animals_supported = false;
+                snap.open_animal_listings_count = 0;
                 snap.open_contracts_count = 0;
                 snap.open_offers_count = 0;
                 snap.approved_count = 0;
@@ -1494,6 +1514,8 @@ impl BridgeManager {
                     snap.contracts_supported = false;
                     snap.vehicles_supported = false;
                     snap.open_vehicle_listings_count = 0;
+                    snap.animals_supported = false;
+                    snap.open_animal_listings_count = 0;
                     snap.open_contracts_count = 0;
                     snap.open_offers_count = 0;
                     snap.approved_count = 0;
@@ -1523,6 +1545,8 @@ impl BridgeManager {
                 snap.contracts_supported = false;
                 snap.vehicles_supported = false;
                 snap.open_vehicle_listings_count = 0;
+                snap.animals_supported = false;
+                snap.open_animal_listings_count = 0;
                 snap.open_contracts_count = 0;
                 snap.open_offers_count = 0;
                 snap.approved_count = 0;
@@ -1572,6 +1596,8 @@ impl BridgeManager {
                 snap.contracts_supported = false;
                 snap.vehicles_supported = false;
                 snap.open_vehicle_listings_count = 0;
+                snap.animals_supported = false;
+                snap.open_animal_listings_count = 0;
                 snap.open_contracts_count = 0;
                 snap.open_offers_count = 0;
                 snap.approved_count = 0;
@@ -1597,6 +1623,7 @@ impl BridgeManager {
         prune_market_data_xmls(&paths.read_dir, 0);
         prune_contract_sync_xmls(&paths.read_dir, 0);
         prune_vehicle_sync_xmls(&paths.read_dir, 0);
+        prune_animal_sync_xmls(&paths.read_dir, 0);
 
         if let Ok(mut paths_guard) = self.active_paths.lock() {
             *paths_guard = Some(paths.clone());
@@ -1620,6 +1647,8 @@ impl BridgeManager {
             snap.contracts_supported = false;
             snap.vehicles_supported = false;
             snap.open_vehicle_listings_count = 0;
+            snap.animals_supported = false;
+            snap.open_animal_listings_count = 0;
             snap.open_contracts_count = 0;
             snap.open_offers_count = 0;
             snap.approved_count = 0;
@@ -1741,6 +1770,7 @@ fn run_bridge_worker(
     let mut version_ok = true;
     let mut contracts_supported = false;
     let mut vehicles_supported = false;
+    let mut animals_supported = false;
     let mut server_notice: Option<ServerNotice> = shared
         .lock()
         .ok()
@@ -1751,6 +1781,7 @@ fn run_bridge_worker(
     let mut last_market_poll = Instant::now() - Duration::from_secs(60);
     let mut last_contract_poll = Instant::now() - Duration::from_secs(60);
     let mut last_vehicle_poll = Instant::now() - Duration::from_secs(60);
+    let mut last_animal_poll = Instant::now() - Duration::from_secs(60);
     let mut last_status_check = Instant::now() - Duration::from_secs(60);
     let mut retry_hold_until: Option<Instant> = None;
     let mut last_mod_info_check = Instant::now() - MOD_INFO_CHECK_INTERVAL;
@@ -1776,6 +1807,7 @@ fn run_bridge_worker(
     let mut delivered_action_ids: VecDeque<String> = VecDeque::new();
     let mut announced_settlement_ids: HashSet<String> = HashSet::new();
     let mut vehicle_sync = VehicleBoardSync::default();
+    let mut animal_sync = AnimalBoardSync::default();
 
     let identity_scope = server_identity_scope(&shared);
     emit_server_identity_state(&shared, &app_handle, &identity_scope, active_server_id.as_deref());
@@ -2052,13 +2084,16 @@ fn run_bridge_worker(
 
                     let next_contracts_supported = next_connected && hs.contracts_supported;
                     let next_vehicles_supported = next_connected && hs.vehicles_supported;
+                    let next_animals_supported = next_connected && hs.animals_supported;
                     let changed_conn = is_connected != next_connected;
                     let changed_branding = active_branding != next_branding;
                     let changed_contracts_sup = contracts_supported != next_contracts_supported
-                        || vehicles_supported != next_vehicles_supported;
+                        || vehicles_supported != next_vehicles_supported
+                        || animals_supported != next_animals_supported;
                     is_connected = next_connected;
                     contracts_supported = next_contracts_supported;
                     vehicles_supported = next_vehicles_supported;
+                    animals_supported = next_animals_supported;
                     active_branding = next_branding.clone();
                     let (r_cnt, w_cnt) = count_bridge_queues(&paths);
 
@@ -2108,6 +2143,10 @@ fn run_bridge_worker(
                         if !vehicles_supported {
                             snap.open_vehicle_listings_count = 0;
                         }
+                        snap.animals_supported = animals_supported;
+                        if !animals_supported {
+                            snap.open_animal_listings_count = 0;
+                        }
                         snap.read_queue_count = r_cnt;
                         snap.write_queue_count = w_cnt;
                         snap.last_error = if !version_ok {
@@ -2139,6 +2178,7 @@ fn run_bridge_worker(
                     is_connected = false;
                     contracts_supported = false;
                     vehicles_supported = false;
+                    animals_supported = false;
                     active_branding = HeartbeatBranding::default();
                     let err_msg = err.to_string();
 
@@ -2196,6 +2236,8 @@ fn run_bridge_worker(
                         snap.contracts_supported = false;
                         snap.vehicles_supported = false;
                         snap.open_vehicle_listings_count = 0;
+                        snap.animals_supported = false;
+                        snap.open_animal_listings_count = 0;
                         snap.open_contracts_count = 0;
                         snap.open_offers_count = 0;
                         snap.read_queue_count = r_cnt;
@@ -2248,6 +2290,7 @@ fn run_bridge_worker(
                         .filter(|_| !hb_connected)
                         .map(OfflineReason::as_str),
                     vehicles_supported: hb_connected && vehicles_supported,
+                    animals_supported: hb_connected && animals_supported,
                 },
             ) {
                 Ok(()) if hb_connected => {
@@ -2460,6 +2503,7 @@ fn run_bridge_worker(
                             announced_settlement_ids.clear();
                             has_synced_contracts_once = false;
                             vehicle_sync.reset();
+                            animal_sync.reset();
                             if let Ok(mut guard) = shared.lock() {
                                 guard.last_seen_server_id = Some(req_sid);
                             }
@@ -2612,6 +2656,8 @@ fn run_bridge_worker(
                                     snap.contracts_supported = false;
                                     snap.vehicles_supported = false;
                                     snap.open_vehicle_listings_count = 0;
+                                    snap.animals_supported = false;
+                                    snap.open_animal_listings_count = 0;
                                     snap.open_contracts_count = 0;
                                     snap.open_offers_count = 0;
                                 });
@@ -2664,6 +2710,7 @@ fn run_bridge_worker(
                             announced_settlement_ids.clear();
                             has_synced_contracts_once = false;
                             vehicle_sync.reset();
+                            animal_sync.reset();
                             if let Ok(mut guard) = shared.lock() {
                                 guard.last_seen_server_id = Some(req_sid);
                             }
@@ -2765,6 +2812,161 @@ fn run_bridge_worker(
                                 emit_snapshot_update(&shared, &app_handle, |snap| {
                                     snap.vehicles_supported = false;
                                     snap.open_vehicle_listings_count = 0;
+                                    snap.animals_supported = false;
+                                    snap.open_animal_listings_count = 0;
+                                });
+                                last_heartbeat = Instant::now() - HEARTBEAT_INTERVAL;
+                            }
+                            Err(err) => {
+                                all_ok = false;
+                                handle_backend_io_error(
+                                    &err,
+                                    &mut is_connected,
+                                    &mut retry_hold_until,
+                                    &mut offline_reason,
+                                    &shared,
+                                    &app_handle,
+                                );
+                                break;
+                            }
+                        }
+                    }
+
+                    if all_ok {
+                        let _ = fs::remove_file(&xml_path);
+                    } else {
+                        break;
+                    }
+                }
+                // Stage 4 animal market (Spec Section 3.7): same flow as the vehicle actions above.
+                Ok(IncomingPacket::AnimalActions(action_list)) => {
+                    let same_savegame = action_list
+                        .iter()
+                        .all(|a| active_server_id.as_deref() == Some(a.server_id.trim()));
+                    if !animals_supported {
+                        synthesize_rejected_animal_actions(
+                            &paths,
+                            &action_list,
+                            ANIMALS_NOT_SUPPORTED_REASON,
+                            same_savegame,
+                            &mut animal_sync,
+                        );
+                        let _ = fs::remove_file(&xml_path);
+                        continue;
+                    }
+
+                    let mut all_ok = true;
+                    for req in action_list {
+                        let req_sid = req.server_id.trim().to_string();
+                        if !req_sid.is_empty() && active_server_id.as_deref() != Some(req_sid.as_str())
+                        {
+                            active_server_id = Some(req_sid.clone());
+                            delivered_action_ids.clear();
+                            announced_settlement_ids.clear();
+                            has_synced_contracts_once = false;
+                            vehicle_sync.reset();
+                            animal_sync.reset();
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.last_seen_server_id = Some(req_sid);
+                            }
+                        }
+                        if req.sub_action == crate::api::types::AnimalSubAction::RequestSync {
+                            animal_sync.delivered_action_ids.clear();
+                        }
+
+                        // Oversized or broken snapshots never leave the client (Spec Section 3.7 limits).
+                        if let Some(reason) = req.local_rejection_reason() {
+                            synthesize_rejected_animal_actions(
+                                &paths,
+                                std::slice::from_ref(&req),
+                                reason,
+                                true,
+                                &mut animal_sync,
+                            );
+                            log_animal_action_outcome(&req, Some(reason), &shared, &app_handle);
+                            continue;
+                        }
+
+                        match submit_animal_action(
+                            backend.as_ref(),
+                            &identity_scope,
+                            &req,
+                            &shared,
+                            &app_handle,
+                        ) {
+                            Ok(state) => {
+                                let rejection = state
+                                    .action_results
+                                    .iter()
+                                    .find(|r| r.action_id == req.action_id)
+                                    .filter(|r| r.status == "REJECTED")
+                                    .map(|r| r.reason.clone());
+                                log_animal_action_outcome(
+                                    &req,
+                                    rejection.as_deref(),
+                                    &shared,
+                                    &app_handle,
+                                );
+                                let undelivered = undelivered_server_secret(
+                                    &shared,
+                                    &identity_scope,
+                                    &req.server_id,
+                                );
+                                // Always a full board, also for an unchanged `REQUEST_SYNC`: the mod
+                                // matches lost `CREATE_LISTING` answers against it.
+                                apply_and_write_animal_state(
+                                    &paths,
+                                    &state,
+                                    undelivered.as_ref().map(|s| (req.server_id.as_str(), s)),
+                                    true,
+                                    &mut animal_sync,
+                                    &shared,
+                                    &app_handle,
+                                );
+                                last_animal_poll = Instant::now();
+                            }
+                            Err(ApiError::ServerSecretInvalid) => {
+                                synthesize_rejected_animal_actions(
+                                    &paths,
+                                    std::slice::from_ref(&req),
+                                    SERVER_SECRET_INVALID_REASON,
+                                    true,
+                                    &mut animal_sync,
+                                );
+                                log_animal_action_outcome(
+                                    &req,
+                                    Some(SERVER_SECRET_INVALID_REASON),
+                                    &shared,
+                                    &app_handle,
+                                );
+                            }
+                            Err(ApiError::Validation(reason)) => {
+                                synthesize_rejected_animal_actions(
+                                    &paths,
+                                    std::slice::from_ref(&req),
+                                    "INVALID_REQUEST",
+                                    true,
+                                    &mut animal_sync,
+                                );
+                                log_animal_action_outcome(
+                                    &req,
+                                    Some(&format!("INVALID_REQUEST: {reason}")),
+                                    &shared,
+                                    &app_handle,
+                                );
+                            }
+                            Err(ApiError::NotSupported(_)) => {
+                                animals_supported = false;
+                                synthesize_rejected_animal_actions(
+                                    &paths,
+                                    std::slice::from_ref(&req),
+                                    ANIMALS_NOT_SUPPORTED_REASON,
+                                    true,
+                                    &mut animal_sync,
+                                );
+                                emit_snapshot_update(&shared, &app_handle, |snap| {
+                                    snap.animals_supported = false;
+                                    snap.open_animal_listings_count = 0;
                                 });
                                 last_heartbeat = Instant::now() - HEARTBEAT_INTERVAL;
                             }
@@ -2933,6 +3135,8 @@ fn run_bridge_worker(
                         snap.contracts_supported = false;
                         snap.vehicles_supported = false;
                         snap.open_vehicle_listings_count = 0;
+                        snap.animals_supported = false;
+                        snap.open_animal_listings_count = 0;
                         snap.open_contracts_count = 0;
                         snap.open_offers_count = 0;
                     });
@@ -3011,6 +3215,84 @@ fn run_bridge_worker(
                     emit_snapshot_update(&shared, &app_handle, |snap| {
                         snap.vehicles_supported = false;
                         snap.open_vehicle_listings_count = 0;
+                        snap.animals_supported = false;
+                        snap.open_animal_listings_count = 0;
+                    });
+                    last_heartbeat = Instant::now() - HEARTBEAT_INTERVAL;
+                }
+                (Err(err), _) => {
+                    handle_backend_io_error(
+                        &err,
+                        &mut is_connected,
+                        &mut retry_hold_until,
+                        &mut offline_reason,
+                        &shared,
+                        &app_handle,
+                    );
+                }
+            }
+        }
+
+        // 7. Periodic Stage 4 animal market poll (`GET /api/v1/animals/state`, Spec Section 3.7).
+        if stop_mode.load(Ordering::SeqCst) != STOP_RUNNING {
+            break;
+        }
+        // Same rule as for contracts and vehicles: a board without savegame identity has no own listings or
+        // settlements and only feeds the UI counter; it never reaches the mod.
+        let animal_identity = active_server_id
+            .as_deref()
+            .filter(|_| is_connected && animals_supported)
+            .and_then(|sid| {
+                poll_server_secret(&shared, &identity_scope, sid).map(|s| (sid.to_string(), s))
+            });
+        if is_connected
+            && animals_supported
+            && (force_sync
+                || (animal_identity.is_some() && !animal_sync.synced_once)
+                || last_animal_poll.elapsed() >= poll_interval)
+        {
+            last_animal_poll = Instant::now();
+            let animal_res = backend.fetch_animals_state(
+                animal_identity.as_ref().map(|(sid, _)| sid.as_str()),
+                animal_identity.as_ref().map(|(_, secret)| secret),
+            );
+            if stop_mode.load(Ordering::SeqCst) != STOP_RUNNING {
+                break;
+            }
+            match (animal_res, animal_identity) {
+                (Ok(state), None) => {
+                    emit_snapshot_update(&shared, &app_handle, |snap| {
+                        snap.animals_supported = true;
+                        snap.open_animal_listings_count = state.listings.len();
+                    });
+                }
+                (Err(ApiError::ServerSecretInvalid), Some((sid, _))) => {
+                    record_server_identity_rejected(&shared, &app_handle, &identity_scope, &sid);
+                    last_animal_poll = Instant::now() - poll_interval;
+                }
+                (Ok(mut state), Some((sid, _))) => {
+                    let undelivered = undelivered_server_secret(&shared, &identity_scope, &sid);
+                    state.action_results.retain(|r| {
+                        !animal_sync
+                            .delivered_action_ids
+                            .iter()
+                            .any(|id| id == &r.action_id)
+                    });
+                    apply_and_write_animal_state(
+                        &paths,
+                        &state,
+                        undelivered.as_ref().map(|s| (sid.as_str(), s)),
+                        force_sync || !animal_sync.synced_once,
+                        &mut animal_sync,
+                        &shared,
+                        &app_handle,
+                    );
+                }
+                (Err(ApiError::NotSupported(_)), _) => {
+                    animals_supported = false;
+                    emit_snapshot_update(&shared, &app_handle, |snap| {
+                        snap.animals_supported = false;
+                        snap.open_animal_listings_count = 0;
                     });
                     last_heartbeat = Instant::now() - HEARTBEAT_INTERVAL;
                 }
@@ -3780,7 +4062,7 @@ fn list_sorted_write_xmls(write_dir: &Path) -> Vec<PathBuf> {
         })
         .collect();
 
-    // Prioritize `whitelist_*.xml`, then `contractAction_*.xml` / `vehicleAction_*.xml`, then `transaction_*.xml`, and handle
+    // Prioritize `whitelist_*.xml`, then `contractAction_*.xml` / `vehicleAction_*.xml` / `animalAction_*.xml`, then `transaction_*.xml`, and handle
     // `marketSwitch_*.xml` last so actions written before the switch still reach the previous market.
     // Numeric sequence suffixes sort numerically so `_2.xml` always executes before `_10.xml`.
     files.sort_by(|a, b| {
@@ -3795,7 +4077,10 @@ fn list_sorted_write_xmls(write_dir: &Path) -> Vec<PathBuf> {
 fn write_filename_sort_key(filename: &str) -> (u8, String, u64, String) {
     let priority = if filename.starts_with("whitelist_") {
         0
-    } else if filename.starts_with("contractAction_") || filename.starts_with("vehicleAction_") {
+    } else if filename.starts_with("contractAction_")
+        || filename.starts_with("vehicleAction_")
+        || filename.starts_with("animalAction_")
+    {
         1
     } else if filename.starts_with("transaction_") {
         2
@@ -4097,7 +4382,7 @@ fn emit_server_identity_state(
     }
 }
 
-/// Sends an action (contracts or vehicles, one secret per savegame) with the best known savegame
+/// Sends an action (contracts, vehicles or animals, one secret per savegame) with the best known savegame
 /// secret. The backend rejects a wrong secret before it applies anything, so the other known secret
 /// (mod or client) is safe to try next.
 #[allow(clippy::too_many_arguments)]
@@ -4155,6 +4440,25 @@ fn submit_vehicle_action(
         shared,
         app_handle,
         |secret| backend.submit_vehicle_action(req.clone(), secret),
+        |state| state.server_secret.as_ref(),
+    )
+}
+
+/// Sends an animal action with the savegame identity shared with the other boards.
+fn submit_animal_action(
+    backend: &dyn BackendService,
+    scope: &str,
+    req: &AnimalActionRequest,
+    shared: &Arc<Mutex<SharedState>>,
+    app_handle: &Option<AppHandle>,
+) -> Result<AnimalStateResponse, ApiError> {
+    submit_with_identity(
+        scope,
+        &req.server_id,
+        req.server_secret.as_ref(),
+        shared,
+        app_handle,
+        |secret| backend.submit_animal_action(req.clone(), secret),
         |state| state.server_secret.as_ref(),
     )
 }
