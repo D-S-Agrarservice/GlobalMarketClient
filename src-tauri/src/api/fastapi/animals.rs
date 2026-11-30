@@ -1,14 +1,15 @@
 //! Stage 4 animal market routes (Spec Section 3.7, `D-S-Agrarservice/GlobalMarketServer#28`):
 //! `GET /api/v1/animals/state` and `POST /api/v1/animals/actions`. Mirrors the vehicle routes; only
-//! the `animals` payload differs.
+//! the `animals` payload differs. Online auctions (Spec Section 3.8) add `PLACE_BID`, the auction
+//! fields of a listing and the `BID_REFUND` settlement fields.
 
 use super::{
     clamp_farm_id, de_i64_lenient, de_string_lenient, default_one_f64, extract_etag, finite_or,
     format_reqwest_error, map_error_response, upper_or, FastApiBackend,
 };
 use crate::api::types::{
-    AnimalActionRequest, AnimalActionResultDto, AnimalSettlementDto, AnimalStateResponse,
-    AnimalsDto, OnlineAnimalListingDto, ServerSecret,
+    AnimalActionRequest, AnimalActionResultDto, AnimalAuctionDto, AnimalSettlementDto,
+    AnimalStateResponse, AnimalsDto, OnlineAnimalListingDto, ServerSecret,
 };
 use crate::api::ApiError;
 use reqwest::header::IF_NONE_MATCH;
@@ -112,6 +113,10 @@ struct WireAnimalActionPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     settlement_ids: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    buy_now_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bid_factor: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     animals: Option<WireAnimals>,
 }
 
@@ -137,6 +142,41 @@ struct WireAnimalListing {
     status: String,
     #[serde(default)]
     animals: Option<WireAnimals>,
+    // Auction fields (Spec Section 3.8), only read for `sale_mode == "AUCTION"`.
+    #[serde(default, alias = "startFactor")]
+    start_factor: Option<f64>,
+    #[serde(default, alias = "buyNowFactor")]
+    buy_now_factor: Option<f64>,
+    #[serde(default, alias = "buyNowAvailable")]
+    buy_now_available: Option<bool>,
+    #[serde(default, alias = "highFactor")]
+    high_factor: Option<f64>,
+    #[serde(default, alias = "bidCount", deserialize_with = "de_i64_lenient")]
+    bid_count: i64,
+    #[serde(default, alias = "highBidServerId", deserialize_with = "de_string_lenient")]
+    high_bid_server_id: String,
+    #[serde(default, alias = "highBidFarmId", deserialize_with = "de_i64_lenient")]
+    high_bid_farm_id: i64,
+}
+
+impl WireAnimalListing {
+    /// Auction state of an `AUCTION` listing; `None` for fixed-price listings.
+    fn auction(&self, sale_mode: &str, price_factor: f64) -> Option<AnimalAuctionDto> {
+        if sale_mode != "AUCTION" {
+            return None;
+        }
+        let factor = |v: Option<f64>, fallback: f64| finite_or(v.unwrap_or(fallback), fallback).max(0.0);
+        let buy_now_factor = factor(self.buy_now_factor, 0.0);
+        Some(AnimalAuctionDto {
+            start_factor: factor(self.start_factor, price_factor),
+            buy_now_factor,
+            buy_now_available: self.buy_now_available.unwrap_or(buy_now_factor > 0.0),
+            high_factor: factor(self.high_factor, 0.0),
+            bid_count: self.bid_count.max(0),
+            high_bid_server_id: self.high_bid_server_id.trim().to_string(),
+            high_bid_farm_id: clamp_farm_id(self.high_bid_farm_id),
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +221,10 @@ struct WireAnimalSettlement {
     buyer_name: String,
     #[serde(default, alias = "sellerName", deserialize_with = "de_string_lenient")]
     seller_name: String,
+    #[serde(default, alias = "bidActionId", deserialize_with = "de_string_lenient")]
+    bid_action_id: String,
+    #[serde(default, deserialize_with = "de_string_lenient")]
+    reason: String,
     #[serde(default)]
     animals: Option<WireAnimals>,
 }
@@ -209,19 +253,23 @@ impl From<WireAnimalState> for AnimalStateResponse {
                 .listings
                 .into_iter()
                 .filter(|l| !l.remote_id.trim().is_empty())
-                .filter_map(|l| {
-                    let animals = AnimalsDto::from(l.animals?);
+                .filter_map(|mut l| {
+                    let animals = AnimalsDto::from(l.animals.take()?);
+                    let sale_mode = upper_or(&l.sale_mode, "FIXED");
+                    let price_factor = finite_or(l.price_factor, 1.0);
+                    let auction = l.auction(&sale_mode, price_factor);
                     Some(OnlineAnimalListingDto {
                         remote_id: l.remote_id.trim().to_string(),
                         create_action_id: l.create_action_id.trim().to_string(),
-                        sale_mode: upper_or(&l.sale_mode, "FIXED"),
+                        sale_mode,
                         seller_server_id: l.seller_server_id.trim().to_string(),
                         seller_farm_id: clamp_farm_id(l.seller_farm_id),
                         seller_name: l.seller_name.trim().to_string(),
-                        price_factor: finite_or(l.price_factor, 1.0),
+                        price_factor,
                         remaining_seconds: l.remaining_seconds.max(0),
                         status: upper_or(&l.status, "OPEN"),
                         animals,
+                        auction,
                     })
                 })
                 .collect(),
@@ -255,11 +303,20 @@ impl From<WireAnimalState> for AnimalStateResponse {
                     price_factor: finite_or(s.price_factor, 1.0),
                     buyer_name: s.buyer_name.trim().to_string(),
                     seller_name: s.seller_name.trim().to_string(),
+                    bid_action_id: s.bid_action_id.trim().to_string(),
+                    reason: s.reason.trim().to_ascii_uppercase(),
                     animals: s.animals.map(AnimalsDto::from),
                 })
                 .collect(),
         }
     }
+}
+
+/// Factors go out with at most four decimals, like the vehicle market's `price_factor`.
+fn round_factor(factor: Option<f64>) -> Option<f64> {
+    factor
+        .filter(|f| f.is_finite())
+        .map(|f| (f * 10_000.0).round() / 10_000.0)
 }
 
 impl FastApiBackend {
@@ -383,12 +440,11 @@ impl FastApiBackend {
             remote_id: remote_id.as_deref(),
             create_action_id: create_action_id.as_deref(),
             sale_mode: sale_mode.as_deref(),
-            price_factor: action
-                .price_factor
-                .filter(|f| f.is_finite())
-                .map(|f| (f * 10_000.0).round() / 10_000.0),
+            price_factor: round_factor(action.price_factor),
             duration_hours: action.duration_hours,
             settlement_ids: settlement_ids.as_deref(),
+            buy_now_factor: round_factor(action.buy_now_factor),
+            bid_factor: round_factor(action.bid_factor),
             animals: action.animals.as_ref().map(WireAnimals::from),
         };
 

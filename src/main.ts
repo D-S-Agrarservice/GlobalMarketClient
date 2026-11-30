@@ -128,6 +128,7 @@ const state: UiState = {
     vehiclesSupported: false,
     openVehicleListingsCount: 0,
     animalsSupported: false,
+    animalAuctionsSupported: false,
     openAnimalListingsCount: 0,
     approvedCount: 0,
     pendingCount: 0,

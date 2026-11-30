@@ -370,6 +370,8 @@ struct WireMetaStatus {
     vehicles_supported: bool,
     #[serde(default, alias = "animalsSupported")]
     animals_supported: bool,
+    #[serde(default, alias = "animalAuctionsSupported")]
+    animal_auctions_supported: bool,
     /// Parsed leniently via [`ServerNotice::from_wire`], so a malformed notice never fails the handshake.
     #[serde(default)]
     notice: Option<serde_json::Value>,
@@ -1276,6 +1278,7 @@ impl BackendService for FastApiBackend {
                 contracts_supported: parsed.contracts_supported,
                 vehicles_supported: parsed.vehicles_supported,
                 animals_supported: parsed.animals_supported,
+                animal_auctions_supported: parsed.animal_auctions_supported,
                 notice: parsed.notice.as_ref().and_then(ServerNotice::from_wire),
                 server_env: normalize_server_env(
                     parsed.server_env.as_ref().and_then(|v| v.as_str()),

@@ -594,6 +594,7 @@ fn diagnostic_report_redacts_usernames_and_market_tokens() {
         vehicles_supported: true,
         open_vehicle_listings_count: 4,
         animals_supported: true,
+        animal_auctions_supported: true,
         open_animal_listings_count: 3,
         approved_count: 10,
         pending_count: 2,
@@ -650,7 +651,7 @@ fn diagnostic_report_redacts_usernames_and_market_tokens() {
     assert!(report.contains("connection_state: \"ONLINE (min_exe_version=0.9.9, latest_exe_version=0.9.20)\""));
     assert!(report.contains("contracts_bridge: \"supported=true, open_contracts=2, open_offers=3\""));
     assert!(report.contains("vehicles_bridge: \"supported=true, open_listings=4\""));
-    assert!(report.contains("animals_bridge: \"supported=true, open_listings=3\""));
+    assert!(report.contains("animals_bridge: \"supported=true, open_listings=3, auctions=true\""));
     assert!(report.contains("client_slot_prefix: \"a3f901…\""));
     assert!(report.contains("lifebit_seq=7"));
     assert!(report.contains("configured (redacted)"));
@@ -3539,6 +3540,7 @@ fn heartbeat_xml_writes_server_notice_and_offline_reason() {
                 offline_reason: reason,
                 vehicles_supported: false,
                 animals_supported: false,
+                animal_auctions_supported: false,
             },
         )
         .unwrap();
@@ -5690,6 +5692,8 @@ fn animal_create_request(action_id: &str) -> AnimalActionRequest {
         price_factor: Some(1.15),
         duration_hours: Some(72),
         settlement_ids: None,
+        buy_now_factor: None,
+        bid_factor: None,
         animals: Some(horse()),
         extras_truncated: false,
         server_secret: None,
@@ -5754,7 +5758,7 @@ fn stage4_animal_action_xml_parsing_with_breed_extras() {
     assert_eq!((animals.num_animals, animals.age, animals.health, animals.reproduction), (1, 38, 96, 0));
     assert_eq!(animals.extra.len(), 4);
     assert_eq!(animals.extra["name"], "Blitz");
-    assert_eq!(create.local_rejection_reason(), None);
+    assert_eq!(create.local_rejection_reason(false), None);
     assert_eq!(actions[1].action_id, format!("{IDENTITY_SERVER_ID}_20261130_1_1"), "a missing actionId is derived");
     assert_eq!(actions[1].create_action_id.as_deref(), Some("a_0"));
     assert_eq!(actions[2].settlement_ids.as_deref(), Some("as_1,as_2"));
@@ -5767,7 +5771,7 @@ fn stage4_animal_action_xml_parsing_with_breed_extras() {
         let IncomingPacket::AnimalActions(mut a) = parse_incoming_write_xml(&xml, "x").unwrap() else {
             panic!("expected animal actions");
         };
-        a.remove(0).local_rejection_reason()
+        a.remove(0).local_rejection_reason(false)
     };
     let base = "subType=\"COW_HOLSTEIN\" type=\"COW\" numAnimals=\"8\" age=\"26\" health=\"100\" reproduction=\"45\"";
     assert_eq!(with(base), None);
@@ -5787,7 +5791,7 @@ fn stage4_animal_action_xml_parsing_with_breed_extras() {
     let IncomingPacket::AnimalActions(a) = parse_incoming_write_xml(&no_animals, "x").unwrap() else {
         panic!("expected animal actions");
     };
-    assert_eq!(a[0].local_rejection_reason(), Some("INVALID_REQUEST"));
+    assert_eq!(a[0].local_rejection_reason(false), Some("INVALID_REQUEST"));
 }
 
 #[test]
@@ -5813,6 +5817,7 @@ fn stage4_animal_sync_xml_masks_ids_and_keeps_its_own_file_class() {
             remaining_seconds: 172_800,
             status: String::new(),
             animals: horse_with_odd_extras,
+            auction: None,
         }],
         action_results: vec![AnimalActionResultDto {
             action_id: "a_2".to_string(),
@@ -5835,6 +5840,8 @@ fn stage4_animal_sync_xml_masks_ids_and_keeps_its_own_file_class() {
             price_factor: 1.10,
             buyer_name: "Südhof".to_string(),
             seller_name: String::new(),
+            bid_action_id: String::new(),
+            reason: String::new(),
             animals: None,
         }],
         server_secret: None,
@@ -5855,7 +5862,7 @@ fn stage4_animal_sync_xml_masks_ids_and_keeps_its_own_file_class() {
     assert!(!xml.contains("bad name") && !xml.contains("999"), "invalid or reserved extras are never written");
     assert!(xml.contains("<result actionId=\"a_2\" subAction=\"CANCEL_LISTING\" status=\"ACCEPTED\" reason=\"\" remoteId=\"a_399\" createActionId=\"a_0\" remainingSeconds=\"0\">"));
     assert!(xml.contains("<settlement settlementId=\"as_51\" type=\"LISTING_SOLD\""));
-    assert!(xml.contains("priceFactor=\"1.1\" buyerName=\"Südhof\" sellerName=\"\" />"));
+    assert!(xml.contains("buyActionId=\"\" priceFactor=\"1.1\" buyerName=\"Südhof\" sellerName=\"\" />"));
     assert!(!xml.contains('\u{feff}'));
 
     // Results only: no `<listings>`, so the mod keeps its board.
@@ -6136,5 +6143,398 @@ fn stage4_animal_actions_without_backend_support_are_rejected_for_the_mod() {
     mgr.shutdown();
     stop.store(true, Ordering::SeqCst);
     handle.join().unwrap();
+    let _ = fs::remove_dir_all(&test_dir);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spec Section 3.8: cross-server animal auctions
+// ---------------------------------------------------------------------------------------------
+
+use globalmarket_client_lib::api::types::AnimalAuctionDto;
+
+fn animal_auction_request(action_id: &str, start: f64, buy_now: Option<f64>, hours: i32) -> AnimalActionRequest {
+    AnimalActionRequest {
+        sale_mode: Some("AUCTION".to_string()),
+        price_factor: Some(start),
+        buy_now_factor: buy_now,
+        duration_hours: Some(hours),
+        ..animal_create_request(action_id)
+    }
+}
+
+fn animal_bid_request(action_id: &str, remote_id: Option<&str>, bid_factor: Option<f64>) -> AnimalActionRequest {
+    AnimalActionRequest {
+        sub_action: AnimalSubAction::PlaceBid,
+        farm_id: Some(2),
+        farm_name: Some("Nordhof".to_string()),
+        remote_id: remote_id.map(str::to_string),
+        sale_mode: None,
+        price_factor: None,
+        duration_hours: None,
+        bid_factor,
+        animals: None,
+        ..animal_create_request(action_id)
+    }
+}
+
+#[test]
+fn stage4_auction_requests_are_parsed_and_checked_locally() {
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<gmDataSync action="animalAction">
+    <request subAction="CREATE_LISTING" actionId="b_1" serverId="{IDENTITY_SERVER_ID}" farmId="1" farmName="Hof Meier" saleMode="AUCTION" priceFactor="0.80" buyNowFactor="1.60" durationHours="24">
+        <animals subType="COW_HOLSTEIN" type="COW" numAnimals="12" age="30" health="100" reproduction="60" />
+    </request>
+    <request subAction="PLACE_BID" actionId="b_2" serverId="{IDENTITY_SERVER_ID}" farmId="2" farmName="Nordhof" remoteId="a_512" bidFactor="1,05" />
+</gmDataSync>"#
+    );
+    let IncomingPacket::AnimalActions(actions) = parse_incoming_write_xml(&xml, "20261130_2").unwrap() else {
+        panic!("expected animal actions");
+    };
+    assert_eq!(actions.len(), 2);
+    let (create, bid) = (&actions[0], &actions[1]);
+    assert!(create.is_auction_listing());
+    assert_eq!((create.price_factor, create.buy_now_factor), (Some(0.8), Some(1.6)));
+    assert_eq!(create.animals.as_ref().unwrap().extra.len(), 0, "auction attributes stay on <request>");
+    assert_eq!(bid.sub_action, AnimalSubAction::PlaceBid);
+    assert_eq!((bid.remote_id.as_deref(), bid.bid_factor), (Some("a_512"), Some(1.05)));
+    assert!(bid.animals.is_none());
+    for req in [create, bid] {
+        assert_eq!(req.local_rejection_reason(true), None);
+        assert_eq!(req.local_rejection_reason(false), Some("AUCTIONS_NOT_SUPPORTED"));
+    }
+    assert_eq!(animal_create_request("f").local_rejection_reason(false), None, "fixed price needs no auction flag");
+
+    // Start 0.50..1.50, buy-now 0 or start + 0.05 .. 2.50, 6/12/24/48 hours.
+    let auction = |start: f64, buy_now: Option<f64>, hours: i32| {
+        animal_auction_request("c", start, buy_now, hours).local_rejection_reason(true)
+    };
+    assert_eq!(auction(0.5, None, 6), None);
+    assert_eq!(auction(1.5, Some(0.0), 48), None, "0 = no buy-now price");
+    assert_eq!(auction(0.8, Some(0.85), 12), None, "buy-now 0.05 above the start");
+    assert_eq!(auction(0.8, Some(2.5), 24), None);
+    assert_eq!(auction(0.49, None, 24), Some("INVALID_REQUEST"));
+    assert_eq!(auction(1.55, None, 24), Some("INVALID_REQUEST"));
+    assert_eq!(auction(0.8, Some(0.84), 24), Some("INVALID_REQUEST"));
+    assert_eq!(auction(0.8, Some(2.55), 24), Some("INVALID_REQUEST"));
+    assert_eq!(auction(0.8, None, 72), Some("INVALID_REQUEST"), "only 6, 12, 24 or 48 hours");
+    let mut broken_herd = animal_auction_request("c", 0.8, None, 24);
+    broken_herd.animals.as_mut().unwrap().num_animals = 0;
+    assert_eq!(broken_herd.local_rejection_reason(true), Some("INVALID_REQUEST"));
+
+    // A bid needs a listing and a factor in 0.50..2.50; whether it is high enough is the backend's call.
+    let bid = |rid: Option<&str>, factor: Option<f64>| {
+        animal_bid_request("p", rid, factor).local_rejection_reason(true)
+    };
+    assert_eq!(bid(Some("a_1"), Some(2.5)), None);
+    assert_eq!(bid(Some("a_1"), Some(0.5)), None);
+    assert_eq!(bid(None, Some(1.0)), Some("INVALID_REQUEST"));
+    assert_eq!(bid(Some(" "), Some(1.0)), Some("INVALID_REQUEST"));
+    assert_eq!(bid(Some("a_1"), None), Some("INVALID_REQUEST"));
+    assert_eq!(bid(Some("a_1"), Some(2.6)), Some("INVALID_REQUEST"));
+    assert_eq!(bid(Some("a_1"), Some(0.4)), Some("INVALID_REQUEST"));
+
+    // PLACE_BID exists on the animal market only.
+    let vehicle_xml = format!(
+        "<gmDataSync action=\"vehicleAction\"><request subAction=\"PLACE_BID\" actionId=\"v\" serverId=\"{IDENTITY_SERVER_ID}\" remoteId=\"v_1\" bidFactor=\"1\" /></gmDataSync>"
+    );
+    match parse_incoming_write_xml(&vehicle_xml, "v").unwrap() {
+        IncomingPacket::VehicleActions(v) => assert!(v.is_empty()),
+        _ => panic!("expected vehicle actions"),
+    }
+}
+
+#[test]
+fn stage4_auction_board_and_bid_refunds_are_mapped_for_mod_and_backend() {
+    let dir = env::temp_dir().join(format!("fs25_gm_auctionsync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let (read_dir, staging) = (dir.join("read"), dir.join(".staging"));
+    fs::create_dir_all(&read_dir).unwrap();
+
+    let state = AnimalStateResponse {
+        updated_at: 1,
+        listings: vec![OnlineAnimalListingDto {
+            remote_id: "a_512".to_string(),
+            create_action_id: String::new(),
+            sale_mode: "AUCTION".to_string(),
+            seller_server_id: String::new(),
+            seller_farm_id: 3,
+            seller_name: "Südhof".to_string(),
+            price_factor: 1.05,
+            remaining_seconds: 5400,
+            status: "OPEN".to_string(),
+            animals: horse(),
+            auction: Some(AnimalAuctionDto {
+                start_factor: 0.8,
+                buy_now_factor: 1.6,
+                buy_now_available: true,
+                high_factor: 1.05,
+                bid_count: 3,
+                high_bid_server_id: IDENTITY_SERVER_ID.to_string(),
+                high_bid_farm_id: 2,
+            }),
+        }],
+        action_results: Vec::new(),
+        settlements: vec![AnimalSettlementDto {
+            settlement_id: "as_77".to_string(),
+            settlement_type: "BID_REFUND".to_string(),
+            target_server_id: IDENTITY_SERVER_ID.to_string(),
+            target_farm_id: 1,
+            remote_id: "a_512".to_string(),
+            create_action_id: String::new(),
+            buy_action_id: String::new(),
+            price_factor: 1.0,
+            buyer_name: String::new(),
+            seller_name: "Südhof".to_string(),
+            bid_action_id: "b_9".to_string(),
+            reason: "OUTBID".to_string(),
+            animals: None,
+        }],
+        server_secret: None,
+    };
+    let xml = fs::read_to_string(write_animal_data_xml(&staging, &read_dir, &state).unwrap()).unwrap();
+    assert!(xml.contains(&format!(
+        "<listing remoteId=\"a_512\" createActionId=\"\" saleMode=\"AUCTION\" sellerServerId=\"\" sellerFarmId=\"3\" sellerName=\"Südhof\" priceFactor=\"1.05\" startFactor=\"0.8\" buyNowFactor=\"1.6\" buyNowAvailable=\"true\" highFactor=\"1.05\" bidCount=\"3\" highBidServerId=\"{IDENTITY_SERVER_ID}\" highBidFarmId=\"2\" remainingSeconds=\"5400\" status=\"OPEN\">"
+    )));
+    assert!(xml.contains(&format!(
+        "<settlement settlementId=\"as_77\" type=\"BID_REFUND\" targetServerId=\"{IDENTITY_SERVER_ID}\" targetFarmId=\"1\" remoteId=\"a_512\" createActionId=\"\" buyActionId=\"\" bidActionId=\"b_9\" priceFactor=\"1\" reason=\"OUTBID\" buyerName=\"\" sellerName=\"Südhof\" />"
+    )));
+
+    // Heartbeat: `animalAuctionsSupported` only together with `animalsSupported` and while connected.
+    let online = dir.join("globalMarketOnline.xml");
+    for (connected, animals, auctions, expected) in [
+        (true, true, true, true),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, false, false),
+    ] {
+        write_heartbeat_xml_with_extras(
+            &staging,
+            &online,
+            connected,
+            "0.9.19",
+            "0.9.10",
+            None,
+            None,
+            true,
+            HeartbeatExtras {
+                animals_supported: animals,
+                animal_auctions_supported: auctions,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hb = fs::read_to_string(&online).unwrap();
+        assert_eq!(
+            hb.contains("animalAuctionsSupported=\"true\""),
+            expected,
+            "{connected} {animals} {auctions}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    // JSON: auction fields and BID_REFUND from the backend, PLACE_BID and auction listings to it.
+    let state_json = r#"{"updated_at":7,
+        "listings":[{"remote_id":"a_512","sale_mode":"auction","seller_farm_id":3,"seller_name":"Südhof","price_factor":1.05,"remaining_seconds":5400,"status":"OPEN",
+            "start_factor":0.8,"buy_now_factor":1.6,"buy_now_available":true,"high_factor":1.05,"bid_count":"3","high_bid_server_id":"a1b2c3d4e5f60718","high_bid_farm_id":2,
+            "animals":{"sub_type":"COW_HOLSTEIN","type":"COW","num_animals":12,"age":30,"health":100,"reproduction":60}},
+            {"remote_id":"a_513","sale_mode":"AUCTION","seller_farm_id":4,"seller_name":"Westhof","price_factor":0.9,"remaining_seconds":60,"status":"OPEN",
+            "animals":{"sub_type":"PIG_LANDRACE","type":"PIG","num_animals":5,"age":10,"health":100,"reproduction":0}},
+            {"remote_id":"a_401","sale_mode":"FIXED","seller_farm_id":2,"seller_name":"Nordhof","price_factor":1.2,"remaining_seconds":100,"status":"OPEN","start_factor":0.5,
+            "animals":{"sub_type":"COW_HOLSTEIN","type":"COW","num_animals":8,"age":26,"health":100,"reproduction":45}}],
+        "action_results":[{"action_id":"b_2","sub_action":"PLACE_BID","status":"ACCEPTED","reason":"","remote_id":"a_512","create_action_id":"","remaining_seconds":5400}],
+        "settlements":[{"settlement_id":"as_77","type":"BID_REFUND","target_server_id":"a1b2c3d4e5f60718","target_farm_id":1,"remote_id":"a_512","bid_action_id":"b_9","price_factor":1.0,"reason":"outbid","seller_name":"Südhof"}]}"#;
+    let (url, handle) = spawn_scripted_server(vec![
+        ("200 OK", "", state_json.to_string()),
+        ("200 OK", "", state_json.to_string()),
+    ]);
+    let api = FastApiBackend::new(url, None, "a1b2c3d4e5f60718".to_string()).unwrap();
+    let state = api
+        .submit_animal_action(animal_bid_request("b_2", Some("a_512"), Some(1.05)), Some(&secret("from-the-mod")))
+        .unwrap();
+    let auction = state.listings[0].auction.as_ref().expect("auction fields");
+    assert_eq!(state.listings[0].sale_mode, "AUCTION");
+    assert_eq!(
+        (auction.start_factor, auction.buy_now_factor, auction.buy_now_available, auction.high_factor, auction.bid_count),
+        (0.8, 1.6, true, 1.05, 3)
+    );
+    assert_eq!((auction.high_bid_server_id.as_str(), auction.high_bid_farm_id), ("a1b2c3d4e5f60718", 2));
+    let bare = state.listings[1].auction.as_ref().unwrap();
+    assert_eq!((bare.start_factor, bare.buy_now_factor, bare.buy_now_available, bare.bid_count), (0.9, 0.0, false, 0));
+    assert!(state.listings[2].auction.is_none(), "fixed-price listings carry no auction");
+    let refund = &state.settlements[0];
+    assert_eq!((refund.bid_action_id.as_str(), refund.reason.as_str(), refund.animals.is_none()), ("b_9", "OUTBID", true));
+    api.submit_animal_action(animal_auction_request("b_1", 0.8, Some(1.6), 24), Some(&secret("from-the-mod")))
+        .unwrap();
+
+    let seen = handle.join().unwrap();
+    let body = |i: usize| -> serde_json::Value {
+        serde_json::from_str(seen[i].split_once("\n\n").unwrap().1).unwrap()
+    };
+    let placed = body(0);
+    assert_eq!(placed["sub_action"], "PLACE_BID");
+    assert_eq!((placed["remote_id"].as_str(), placed["bid_factor"].as_f64()), (Some("a_512"), Some(1.05)));
+    assert!(placed.get("animals").is_none() && placed.get("buy_now_factor").is_none());
+    let created = body(1);
+    assert_eq!((created["sale_mode"].as_str(), created["price_factor"].as_f64()), (Some("AUCTION"), Some(0.8)));
+    assert_eq!((created["buy_now_factor"].as_f64(), created["duration_hours"].as_i64()), (Some(1.6), Some(24)));
+    assert!(created.get("bid_factor").is_none());
+}
+
+#[test]
+fn stage4_mock_animal_auctions_follow_spec_3_8() {
+    fn listing<'a>(state: &'a AnimalStateResponse, remote_id: &str) -> &'a OnlineAnimalListingDto {
+        state.listings.iter().find(|l| l.remote_id == remote_id).expect("listing on the board")
+    }
+    fn answer(state: &AnimalStateResponse, action_id: &str) -> (String, String) {
+        let r = state.action_results.iter().find(|r| r.action_id == action_id).expect("result");
+        (r.status.clone(), r.reason.clone())
+    }
+
+    let mock = LocalMockBackend::new();
+    assert!(mock.check_status().unwrap().animal_auctions_supported);
+    let state = mock
+        .submit_animal_action(animal_auction_request("u_1", 0.8, Some(1.6), 24), None)
+        .unwrap();
+    let issued = state.server_secret.clone().expect("first action registers the savegame");
+    let own_id = state.action_results.iter().find(|r| r.action_id == "u_1").unwrap().remote_id.clone();
+    let own = listing(&state, &own_id).auction.clone().unwrap();
+    assert_eq!((own.start_factor, own.buy_now_factor, own.buy_now_available, own.bid_count), (0.8, 1.6, true, 0));
+    let foreign = state
+        .listings
+        .iter()
+        .find(|l| l.sale_mode == "AUCTION" && l.seller_server_id.is_empty())
+        .expect("sample auction of another savegame")
+        .remote_id
+        .clone();
+    let send = |req: AnimalActionRequest| mock.submit_animal_action(req, Some(&issued)).unwrap();
+    let bid = |id: &str, rid: &str, factor: f64| animal_bid_request(id, Some(rid), Some(factor));
+
+    // The sample auction starts at 0.9 with buy-now at 1.6.
+    assert_eq!(answer(&send(bid("u_2", &foreign, 0.85)), "u_2").1, "BID_TOO_LOW");
+    assert_eq!(answer(&send(bid("u_3", &foreign, 1.6)), "u_3").1, "INVALID_REQUEST", "at the buy-now price");
+    assert_eq!(answer(&send(bid("u_4", "mock_a_1", 1.0)), "u_4").1, "NOT_AN_AUCTION");
+    let own_bid = AnimalActionRequest { farm_id: Some(1), ..bid("u_5", &own_id, 0.9) };
+    assert_eq!(answer(&send(own_bid), "u_5").1, "OWN_LISTING");
+    let state = send(bid("u_6", &foreign, 0.9));
+    assert_eq!(answer(&state, "u_6"), ("ACCEPTED".to_string(), String::new()));
+    let lead = listing(&state, &foreign);
+    let a = lead.auction.clone().unwrap();
+    assert_eq!((lead.price_factor, a.high_factor, a.bid_count), (0.9, 0.9, 1));
+    assert_eq!((a.high_bid_server_id.as_str(), a.high_bid_farm_id), (IDENTITY_SERVER_ID, 2), "own lead is visible");
+
+    // A raise needs +0.05 and refunds the earlier bid with RAISED.
+    assert_eq!(answer(&send(bid("u_7", &foreign, 0.92)), "u_7").1, "BID_TOO_LOW");
+    let state = send(bid("u_8", &foreign, 0.95));
+    let refund = state.settlements.iter().find(|s| s.settlement_type == "BID_REFUND").unwrap();
+    assert_eq!(
+        (refund.bid_action_id.as_str(), refund.reason.as_str(), refund.price_factor, refund.target_farm_id),
+        ("u_6", "RAISED", 0.9, 2)
+    );
+    assert!(refund.settlement_id.starts_with("as_") && refund.animals.is_none());
+
+    // A foreign bidder outbids the savegame and bids on its auction, which then cannot be withdrawn.
+    mock.simulate_animal_activity();
+    let state = mock.fetch_animals_state(Some(IDENTITY_SERVER_ID), Some(&issued)).unwrap();
+    assert!(state.settlements.iter().any(|s| s.bid_action_id == "u_8" && s.reason == "OUTBID"));
+    let a = listing(&state, &foreign).auction.clone().unwrap();
+    assert_eq!((a.high_factor, a.high_bid_server_id.as_str(), a.high_bid_farm_id), (1.0, "", 0), "a foreign lead is masked");
+    assert_eq!(listing(&state, &own_id).auction.as_ref().unwrap().bid_count, 1);
+    let cancel = AnimalActionRequest {
+        sub_action: AnimalSubAction::CancelListing,
+        remote_id: Some(own_id.clone()),
+        animals: None,
+        ..animal_create_request("u_9")
+    };
+    assert_eq!(answer(&send(cancel), "u_9").1, "AUCTION_HAS_BIDS");
+
+    // Buy-now ends the auction at 1.6 and refunds the open bid with AUCTION_ENDED.
+    assert_eq!(answer(&send(bid("u_10", &foreign, 1.05)), "u_10").0, "ACCEPTED");
+    let buy_now = AnimalActionRequest {
+        sub_action: AnimalSubAction::BuyListing,
+        remote_id: Some(foreign.clone()),
+        farm_id: Some(2),
+        animals: None,
+        ..animal_create_request("u_11")
+    };
+    let state = send(buy_now);
+    assert_eq!(answer(&state, "u_11").0, "ACCEPTED");
+    assert!(state.settlements.iter().any(|s| s.bid_action_id == "u_10" && s.reason == "AUCTION_ENDED"));
+    let bought = state.settlements.iter().find(|s| s.settlement_type == "LISTING_BOUGHT").unwrap();
+    assert_eq!((bought.buy_action_id.as_str(), bought.price_factor), ("u_11", 1.6));
+    assert!(state.listings.iter().all(|l| l.remote_id != foreign));
+    let buy_now_own_auction = AnimalActionRequest {
+        sub_action: AnimalSubAction::BuyListing,
+        remote_id: Some(own_id.clone()),
+        farm_id: Some(2),
+        animals: None,
+        ..animal_create_request("u_12")
+    };
+    assert_eq!(answer(&send(buy_now_own_auction), "u_12").0, "ACCEPTED", "buy-now on the own auction by another farm");
+
+    // An auction that runs out with a bid goes to the bidder; the seller gets LISTING_SOLD.
+    let state = send(animal_auction_request("u_13", 1.0, None, 6));
+    let second = answer(&state, "u_13");
+    assert_eq!(second.0, "ACCEPTED");
+    let second_id = state.action_results.iter().find(|r| r.action_id == "u_13").unwrap().remote_id.clone();
+    assert_eq!(answer(&send(bid("u_14", &second_id, 2.5)), "u_14").0, "ACCEPTED", "no buy-now: up to 2.50");
+    mock.expire_all_animal_listings();
+    let state = mock.fetch_animals_state(Some(IDENTITY_SERVER_ID), Some(&issued)).unwrap();
+    let won = state.settlements.iter().find(|s| s.settlement_type == "LISTING_BOUGHT" && s.remote_id == second_id).unwrap();
+    assert_eq!((won.buy_action_id.as_str(), won.price_factor, won.target_farm_id), ("u_14", 2.5, 2));
+    assert!(won.animals.is_some());
+    let sold = state.settlements.iter().find(|s| s.settlement_type == "LISTING_SOLD" && s.remote_id == second_id).unwrap();
+    assert_eq!((sold.price_factor, sold.create_action_id.as_str(), sold.buyer_name.as_str()), (2.5, "u_13", "Nordhof"));
+
+    mock.set_simulated_animal_auctions_supported(false);
+    assert!(!mock.check_status().unwrap().animal_auctions_supported);
+    let state = send(animal_auction_request("u_15", 0.8, None, 24));
+    assert_eq!(answer(&state, "u_15").1, "INVALID_REQUEST");
+}
+
+#[test]
+fn stage4_end_to_end_animal_auction_with_mock_backend() {
+    let (test_dir, config_file, bridge_root) = identity_test_profile(
+        "auctions",
+        AppConfig {
+            backend_mode: BackendMode::Mock,
+            ..AppConfig::default()
+        },
+    );
+    let read_dir = bridge_root.join("read");
+    let mgr = BridgeManager::new(config_file, None);
+    wait_for_heartbeat_flag(&bridge_root, "animalAuctionsSupported=\"true\"");
+    let req = |attrs: &str| format!("    <request serverId=\"{IDENTITY_SERVER_ID}\" {attrs} />");
+
+    let xml = send_animal_xml(
+        &bridge_root,
+        1,
+        &req("subAction=\"REQUEST_SYNC\" actionId=\"e_1\" serverSecret=\"\""),
+        &|xml| xml.contains("<serverIdentity ") && xml.contains("<listings>"),
+    );
+    let issued = extract_attr(&xml, "serverIdentity", "serverSecret").expect("secret");
+    assert!(xml.contains("<listing remoteId=\"mock_a_3\" createActionId=\"\" saleMode=\"AUCTION\""));
+    assert!(xml.contains("startFactor=\"0.9\" buyNowFactor=\"1.6\" buyNowAvailable=\"true\" highFactor=\"0\" bidCount=\"0\" highBidServerId=\"\" highBidFarmId=\"0\""));
+
+    clear_dir(&read_dir);
+    let xml = send_animal_xml(
+        &bridge_root,
+        2,
+        &req(&format!(
+            "subAction=\"PLACE_BID\" actionId=\"e_2\" serverSecret=\"{issued}\" farmId=\"2\" farmName=\"Nordhof\" remoteId=\"mock_a_3\" bidFactor=\"1.05\""
+        )),
+        &|xml| xml.contains("actionId=\"e_2\""),
+    );
+    assert!(xml.contains("<result actionId=\"e_2\" subAction=\"PLACE_BID\" status=\"ACCEPTED\" reason=\"\" remoteId=\"mock_a_3\""));
+    assert!(xml.contains(&format!(
+        "priceFactor=\"1.05\" startFactor=\"0.9\" buyNowFactor=\"1.6\" buyNowAvailable=\"true\" highFactor=\"1.05\" bidCount=\"1\" highBidServerId=\"{IDENTITY_SERVER_ID}\" highBidFarmId=\"2\""
+    )));
+    let logs = mgr.get_logs();
+    assert!(logs
+        .iter()
+        .any(|l| l.key.as_deref() == Some("logAnimalActionSent") && l.message.contains("PLACE_BID")));
+    assert!(mgr.generate_diagnostic_report().contains(", auctions=true\""));
+
+    mgr.shutdown();
     let _ = fs::remove_dir_all(&test_dir);
 }

@@ -816,6 +816,7 @@ impl BackendService for LocalMockBackend {
             contracts_supported: guard.simulated_contracts_supported,
             vehicles_supported: guard.vehicles.supported,
             animals_supported: guard.animals.supported,
+            animal_auctions_supported: guard.animals.supported && guard.animals.auctions_supported,
             notice: guard.simulated_notice.clone(),
             server_env: None,
         })

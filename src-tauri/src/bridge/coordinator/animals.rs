@@ -222,7 +222,10 @@ pub(super) fn format_animal_action_detail(req: &AnimalActionRequest) -> String {
         };
     }
     if let Some(ref rid) = req.remote_id {
-        return format!("#{rid}");
+        return match req.bid_factor {
+            Some(factor) => format!("#{rid} • ×{factor:.2}"),
+            None => format!("#{rid}"),
+        };
     }
     req.create_action_id
         .clone()

@@ -556,7 +556,7 @@ From `FS25_GlobalMarket v0.9.9.34` the mod supports cross-server exchange of pla
 
 ### 3.7 Cross-Server Animal Market (Stage 4: `animalAction` & `animalData`)
 
-> **Status:** draft by the mod side (2026-11-30). Client: implemented on `develop_floowy` (not released yet), including the client's mock mode, which simulates the animal market so the mod side can test without a backend. Backend: not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. The local animal market (fixed price, great demand, auctions, NPC dealers) is finished in the mod from `FS25_GlobalMarket v0.11.0.16` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through `globalMarketOnline#animalsSupported="true"` (same capability principle as `contractsSupported` / `vehiclesSupported`): the client sets the flag only while it is connected and the backend reports `animals_supported: true` in `/api/v1/meta/status` (default `false`).
+> **Status:** draft by the mod side (2026-11-30). Client: implemented on `develop_floowy` (not released yet), including the client's mock mode, which simulates the animal market so the mod side can test without a backend. Mod: implemented from `FS25_GlobalMarket v0.11.0.59` and tested against the client's mock mode (2026-11-30). Backend: not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. The local animal market (fixed price, great demand, auctions, NPC dealers) is finished in the mod from `FS25_GlobalMarket v0.11.0.16` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through `globalMarketOnline#animalsSupported="true"` (same capability principle as `contractsSupported` / `vehiclesSupported`): the client sets the flag only while it is connected and the backend reports `animals_supported: true` in `/api/v1/meta/status` (default `false`).
 
 The flow deliberately matches the used vehicle market (3.6): the same sub-actions, the same escrow, reconciliation and settlement rules, the same server secret. Differences exist only in the content (`<animals>` instead of `<vehicle>`), the price range and the delivery on the buyer side. Anything not stated otherwise here works as in 3.6.
 
@@ -631,7 +631,7 @@ The flow deliberately matches the used vehicle market (3.6): the same sub-action
 
 ### 3.8 Cross-Server Animal Auctions (extension of 3.7)
 
-> **Status:** draft by the mod side (2026-11-30), not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#57`. Client: `D-S-Agrarservice/GlobalMarketClient#7`. Backend: `D-S-Agrarservice/GlobalMarketServer#28`. The local animal auctions are finished in the mod from `FS25_GlobalMarket v0.11.0.15` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through its own capability `globalMarketOnline#animalAuctionsSupported="true"`, so a backend can offer fixed-price animal listings (3.7) without auctions: the client sets the flag only while it is connected and the backend reports `animal_auctions_supported: true` in `/api/v1/meta/status` (default `false`). Without the flag Lua offers online animal listings with a fixed price only.
+> **Status:** draft by the mod side (2026-11-30). Client: implemented on `develop_floowy` (not released yet), including auctions in the mock mode (foreign bidders, outbid and raise refunds, late-bid extension, buy-now, end of auction). Mod and backend: not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#57`. Client: `D-S-Agrarservice/GlobalMarketClient#7`. Backend: `D-S-Agrarservice/GlobalMarketServer#28`. The local animal auctions are finished in the mod from `FS25_GlobalMarket v0.11.0.15` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through its own capability `globalMarketOnline#animalAuctionsSupported="true"`, so a backend can offer fixed-price animal listings (3.7) without auctions: the client sets the flag only while it is connected and the backend reports `animal_auctions_supported: true` in `/api/v1/meta/status` (default `false`). Without the flag Lua offers online animal listings with a fixed price only.
 
 Auctions use the files, sub-actions, escrow, reconciliation, settlements and the server secret of 3.7. Only the differences are described here. The rules are those of the local animal auctions; the backend runs the auction, because bidders on several servers bid at the same time.
 
@@ -650,7 +650,7 @@ Auctions use the files, sub-actions, escrow, reconciliation, settlements and the
 * **Seller:** `LISTING_SOLD` with `priceFactor` = winning factor (seller server pays `priceFactor` x its own escrow dealer value), `LISTING_EXPIRED` without a bid.
 * **Board (`<listing>` with `saleMode="AUCTION"`):** additional attributes `startFactor`, `buyNowFactor` (`0` = none), `buyNowAvailable` (`bool`), `highFactor` (`0` = no bid yet), `bidCount`, `highBidServerId` and `highBidFarmId`. `priceFactor` carries the current factor (highest bid, otherwise start). **Masking:** `highBidServerId` / `highBidFarmId` are filled only on the server whose farm holds the highest bid, elsewhere `""` / `0`, like the seller ids in 3.6.
 * **New settlement `BID_REFUND`:** `settlementId` (`as_...`), `targetServerId`, `targetFarmId`, `remoteId`, `bidActionId` (the `actionId` of the refunded bid), `priceFactor` (factor of the refunded bid), `reason` (`OUTBID`, `RAISED`, `AUCTION_ENDED`, `CANCELLED` when the backend removes the auction). No `<animals>`. Delivered until `ACK_SETTLEMENT` and acknowledged after saving, like every other settlement.
-* **New reasons:** `BID_TOO_LOW`, `AUCTION_HAS_BIDS`, `BUY_NOW_UNAVAILABLE`, `NOT_AN_AUCTION`.
+* **New reasons:** `BID_TOO_LOW`, `AUCTION_HAS_BIDS`, `BUY_NOW_UNAVAILABLE`, `NOT_AN_AUCTION`; from the client `AUCTIONS_NOT_SUPPORTED`.
 * **JSON mapping (Client <-> Backend):** as in 3.7 (camelCase attribute = snake_case field): `start_factor`, `buy_now_factor`, `buy_now_available`, `high_factor`, `bid_count`, `high_bid_server_id`, `high_bid_farm_id`, `bid_factor`; settlement fields `bid_action_id` and `reason`.
 
 1. **Outgoing actions (`write/animalAction_<date>_<seq>.xml`):**
@@ -682,10 +682,16 @@ Auctions use the files, sub-actions, escrow, reconciliation, settlements and the
    </gmDataSync>
    ```
 
-3. **Open points (for client and backend):**
-   * Is the late-bid rule (`300 s`) fine for the backend, or does it prefer another value?
-   * Limit of `20` active bids per farm.
-   * Should the backend also refund a farm's earlier bid as `BID_REFUND` with `reason="RAISED"` (proposal above), or keep one bid per farm and only report the new amount? The proposal keeps every bid independent, so no answer can be lost between raise and outbid.
+3. **Decisions on the open points (2026-11-30, client view, posted on `D-S-Agrarservice/FS25_GlobalMarket#57`; the backend can still object on `D-S-Agrarservice/GlobalMarketServer#28`):**
+   * **Late bids:** `300 s` stays. The client polls `/animals/state` with the backend's `poll_interval_sec` (`2..120 s`, default `10 s`), so other bidders see a late bid well inside the window.
+   * **Active bids:** at most `20` per farm.
+   * **Raising:** a raise is a new bid; the farm's earlier bid ends with `BID_REFUND`, `reason="RAISED"`.
+   * **`buyNowAvailable`:** a bid at or above an available buy-now price is rejected (`INVALID_REQUEST`), so no bid can reach it. The flag stays `true` for the whole auction whenever `buyNowFactor > 0`. It stays in the format, so a backend could later hide buy-now after the first bid without a format change.
+   * **No capability:** if Lua sends `saleMode="AUCTION"` or `PLACE_BID` while `animalAuctionsSupported` is not `true`, the client answers it itself with `REJECTED`, `reason="AUCTIONS_NOT_SUPPORTED"`; Lua releases the escrow or the bid reservation. `PLACE_BID` in a `vehicleAction` file is not a known sub-action and is dropped.
+   * **Auction removed by the backend:** the bidders get `BID_REFUND` with `reason="CANCELLED"`, the seller gets `LISTING_EXPIRED` with `<animals>`, as with an auction without bids.
+   * **No automatic repeat of `PLACE_BID`:** the `120 s` repeat with a new `actionId` (3.6) would place a second bid. A `PLACE_BID` without a result is cleared by `REQUEST_SYNC` and the settlements (`BID_REFUND` or `LISTING_BOUGHT`), as described above for a lost `ACCEPTED`.
+   * **Local checks in the client** before anything is sent: for `AUCTION`, `priceFactor` (start) `0.50..1.50`, `buyNowFactor` `0` or `start + 0.05 .. 2.50`, `durationHours` `6`, `12`, `24` or `48`; for `PLACE_BID`, a non-empty `remoteId` and `bidFactor` `0.50..2.50`. Violations get `REJECTED`, `reason="INVALID_REQUEST"`. Whether a bid is high enough only the backend decides (`BID_TOO_LOW`).
+   * **Attributes on the mod side:** the client writes the auction attributes of a `<listing>` only for `saleMode="AUCTION"`, and `bidActionId` / `reason` of a `<settlement>` only when they are set (`BID_REFUND`).
 
 ---
 
@@ -732,7 +738,7 @@ The production implementation of the XML bridge lives in the `GlobalMarketClient
 | Offline reasons and server notices (3.1.3) | `src-tauri/src/bridge/notice.rs` |
 | Logo conversion to `.dds` (3.1) | `src-tauri/src/bridge/dds.rs` |
 | Backend DTOs (`MarketItemDto`, `TransactionRequest`, contract / vehicle / animal DTOs, `LoadedMap`) | `src-tauri/src/api/types.rs` |
-| Animal market: HTTP routes, bridge logic, mock simulation | `src-tauri/src/api/fastapi/animals.rs`, `src-tauri/src/bridge/coordinator/animals.rs`, `src-tauri/src/api/mock/animals.rs` |
+| Animal market and auctions: HTTP routes, bridge logic, mock simulation | `src-tauri/src/api/fastapi/animals.rs`, `src-tauri/src/bridge/coordinator/animals.rs`, `src-tauri/src/api/mock/animals.rs`, `src-tauri/src/api/mock/animals/auctions.rs` |
 | HTTP client for the FastAPI backend (routes, headers, error codes) | `src-tauri/src/api/fastapi.rs` |
 | Integration tests of the bridge (mock backend on `127.0.0.1`) | `src-tauri/tests/bridge_suite.rs` |
 

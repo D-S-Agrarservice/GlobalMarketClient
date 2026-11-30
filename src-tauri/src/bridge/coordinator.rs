@@ -154,6 +154,9 @@ pub struct BridgeSnapshot {
     pub open_vehicle_listings_count: usize,
     /// Stage 4 animal market available (`animals_supported`, Spec Section 3.7).
     pub animals_supported: bool,
+    /// Online animal auctions available (`animal_auctions_supported`, Spec Section 3.8); only
+    /// meaningful together with `animals_supported`.
+    pub animal_auctions_supported: bool,
     pub open_animal_listings_count: usize,
     pub approved_count: usize,
     pub pending_count: usize,
@@ -319,6 +322,7 @@ impl BridgeManager {
             vehicles_supported: false,
             open_vehicle_listings_count: 0,
             animals_supported: false,
+            animal_auctions_supported: false,
             open_animal_listings_count: 0,
             approved_count: 0,
             pending_count: 0,
@@ -1771,6 +1775,7 @@ fn run_bridge_worker(
     let mut contracts_supported = false;
     let mut vehicles_supported = false;
     let mut animals_supported = false;
+    let mut animal_auctions_supported = false;
     let mut server_notice: Option<ServerNotice> = shared
         .lock()
         .ok()
@@ -2085,15 +2090,19 @@ fn run_bridge_worker(
                     let next_contracts_supported = next_connected && hs.contracts_supported;
                     let next_vehicles_supported = next_connected && hs.vehicles_supported;
                     let next_animals_supported = next_connected && hs.animals_supported;
+                    let next_animal_auctions_supported =
+                        next_animals_supported && hs.animal_auctions_supported;
                     let changed_conn = is_connected != next_connected;
                     let changed_branding = active_branding != next_branding;
                     let changed_contracts_sup = contracts_supported != next_contracts_supported
                         || vehicles_supported != next_vehicles_supported
-                        || animals_supported != next_animals_supported;
+                        || animals_supported != next_animals_supported
+                        || animal_auctions_supported != next_animal_auctions_supported;
                     is_connected = next_connected;
                     contracts_supported = next_contracts_supported;
                     vehicles_supported = next_vehicles_supported;
                     animals_supported = next_animals_supported;
+                    animal_auctions_supported = next_animal_auctions_supported;
                     active_branding = next_branding.clone();
                     let (r_cnt, w_cnt) = count_bridge_queues(&paths);
 
@@ -2144,6 +2153,7 @@ fn run_bridge_worker(
                             snap.open_vehicle_listings_count = 0;
                         }
                         snap.animals_supported = animals_supported;
+                        snap.animal_auctions_supported = animal_auctions_supported;
                         if !animals_supported {
                             snap.open_animal_listings_count = 0;
                         }
@@ -2291,6 +2301,9 @@ fn run_bridge_worker(
                         .map(OfflineReason::as_str),
                     vehicles_supported: hb_connected && vehicles_supported,
                     animals_supported: hb_connected && animals_supported,
+                    animal_auctions_supported: hb_connected
+                        && animals_supported
+                        && animal_auctions_supported,
                 },
             ) {
                 Ok(()) if hb_connected => {
@@ -2874,8 +2887,9 @@ fn run_bridge_worker(
                             animal_sync.delivered_action_ids.clear();
                         }
 
-                        // Oversized or broken snapshots never leave the client (Spec Section 3.7 limits).
-                        if let Some(reason) = req.local_rejection_reason() {
+                        // Oversized or broken snapshots and auction actions the backend does not
+                        // offer never leave the client (Spec Sections 3.7 and 3.8).
+                        if let Some(reason) = req.local_rejection_reason(animal_auctions_supported) {
                             synthesize_rejected_animal_actions(
                                 &paths,
                                 std::slice::from_ref(&req),

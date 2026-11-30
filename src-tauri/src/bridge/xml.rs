@@ -9,7 +9,7 @@
 
 use crate::api::types::{
     is_valid_animal_extra_name, AnimalActionRequest, AnimalActionResultDto, AnimalStateResponse,
-    AnimalSubAction, AnimalsDto, MAX_ANIMAL_EXTRAS, ContractActionRequest, ContractActionResultDto, ContractStateResponse, ContractSubAction,
+    AnimalAuctionDto, AnimalSubAction, AnimalsDto, MAX_ANIMAL_EXTRAS, ContractActionRequest, ContractActionResultDto, ContractStateResponse, ContractSubAction,
     MarketItemDto, ServerSecret, TransactionRequest, TransactionType, VehicleActionRequest,
     VehicleActionResultDto, VehicleConfigDto, VehicleDto, VehicleStateResponse, VehicleSubAction,
     WhitelistItemDto, WhitelistSyncRequest, MAX_VEHICLE_CONFIGS,
@@ -214,6 +214,8 @@ pub struct HeartbeatExtras<'a> {
     pub vehicles_supported: bool,
     /// Stage 4 capability flag `animalsSupported` (Spec Section 3.7), only `true` while connected.
     pub animals_supported: bool,
+    /// Capability flag `animalAuctionsSupported` (Spec Section 3.8), only written with `animals_supported`.
+    pub animal_auctions_supported: bool,
 }
 
 /// Compares SemVer (`MAJOR.MINOR.PATCH`) and 4-part (`MAJOR.MINOR.PATCH.BUILD`) version strings
@@ -404,6 +406,9 @@ pub fn write_heartbeat_xml_with_extras(
     }
     if is_connected && extras.animals_supported {
         root_attrs.push_str(" animalsSupported=\"true\"");
+        if extras.animal_auctions_supported {
+            root_attrs.push_str(" animalAuctionsSupported=\"true\"");
+        }
     }
 
     if effective.is_private_market {
@@ -1138,6 +1143,20 @@ fn new_animal_sync_path(read_dir: &Path) -> PathBuf {
 
 /// Atomically writes `read/gmAnimalSync_<ts>_<seq>.xml` (`action="animalData"`, Spec Section 3.7).
 /// Own filename class, so no other retention ever evicts unread animal results or settlements.
+/// Auction attributes of an animal `<listing>` (Spec Section 3.8), each with a leading space.
+fn animal_auction_attrs(a: &AnimalAuctionDto) -> String {
+    format!(
+        " startFactor=\"{}\" buyNowFactor=\"{}\" buyNowAvailable=\"{}\" highFactor=\"{}\" bidCount=\"{}\" highBidServerId=\"{}\" highBidFarmId=\"{}\"",
+        fmt_float(a.start_factor),
+        fmt_float(a.buy_now_factor),
+        a.buy_now_available,
+        fmt_float(a.high_factor),
+        a.bid_count.clamp(0, i32::MAX as i64),
+        escape(a.high_bid_server_id.trim()),
+        a.high_bid_farm_id.clamp(0, i32::MAX),
+    )
+}
+
 pub fn write_animal_data_xml(
     staging_dir: &Path,
     read_dir: &Path,
@@ -1188,12 +1207,13 @@ pub fn write_animal_data_xml_with_identity(
         });
         // Masked ids of other savegames stay `""`: the mod treats them as foreign listings.
         xml.push_str(&format!(
-            "        <listing remoteId=\"{rid}\" createActionId=\"{}\" saleMode=\"{sale_mode}\" sellerServerId=\"{}\" sellerFarmId=\"{}\" sellerName=\"{}\" priceFactor=\"{}\" remainingSeconds=\"{}\" status=\"{status}\">\n",
+            "        <listing remoteId=\"{rid}\" createActionId=\"{}\" saleMode=\"{sale_mode}\" sellerServerId=\"{}\" sellerFarmId=\"{}\" sellerName=\"{}\" priceFactor=\"{}\"{} remainingSeconds=\"{}\" status=\"{status}\">\n",
             escape(l.create_action_id.trim()),
             escape(l.seller_server_id.trim()),
             l.seller_farm_id.clamp(0, i32::MAX),
             escape(l.seller_name.trim()),
             fmt_float(l.price_factor),
+            l.auction.as_ref().map(animal_auction_attrs).unwrap_or_default(),
             l.remaining_seconds.clamp(0, i32::MAX as i64),
         ));
         push_animals_xml(&mut xml, &l.animals, "            ");
@@ -1209,15 +1229,26 @@ pub fn write_animal_data_xml_with_identity(
         if sid.is_empty() {
             continue;
         }
+        // `bidActionId` and `reason` only exist on `BID_REFUND` (Spec Section 3.8).
+        let optional_attr = |name: &str, value: &str| {
+            let value = value.trim();
+            if value.is_empty() {
+                String::new()
+            } else {
+                format!(" {name}=\"{}\"", escape(value))
+            }
+        };
         xml.push_str(&format!(
-            "        <settlement settlementId=\"{sid}\" type=\"{}\" targetServerId=\"{}\" targetFarmId=\"{}\" remoteId=\"{}\" createActionId=\"{}\" buyActionId=\"{}\" priceFactor=\"{}\" buyerName=\"{}\" sellerName=\"{}\"",
+            "        <settlement settlementId=\"{sid}\" type=\"{}\" targetServerId=\"{}\" targetFarmId=\"{}\" remoteId=\"{}\" createActionId=\"{}\" buyActionId=\"{}\"{} priceFactor=\"{}\"{} buyerName=\"{}\" sellerName=\"{}\"",
             escape(s.settlement_type.trim()),
             escape(s.target_server_id.trim()),
             s.target_farm_id.clamp(0, i32::MAX),
             escape(s.remote_id.trim()),
             escape(s.create_action_id.trim()),
             escape(s.buy_action_id.trim()),
+            optional_attr("bidActionId", &s.bid_action_id),
             fmt_float(s.price_factor),
+            optional_attr("reason", &s.reason),
             escape(s.buyer_name.trim()),
             escape(s.seller_name.trim()),
         ));
@@ -1582,9 +1613,10 @@ fn parse_animals_start(e: &BytesStart<'_>) -> (AnimalsDto, bool) {
 }
 
 /// Turns a parsed `<request>` (same attributes as the vehicle market) into an animal action.
+/// The sub-action and the auction attributes are read by [`parse_animal_request_start`].
 fn into_animal_request(v: VehicleActionRequest) -> AnimalActionRequest {
     AnimalActionRequest {
-        sub_action: v.sub_action,
+        sub_action: AnimalSubAction::RequestSync,
         action_id: v.action_id,
         server_id: v.server_id,
         farm_id: v.farm_id,
@@ -1595,6 +1627,8 @@ fn into_animal_request(v: VehicleActionRequest) -> AnimalActionRequest {
         price_factor: v.price_factor,
         duration_hours: v.duration_hours,
         settlement_ids: v.settlement_ids,
+        buy_now_factor: None,
+        bid_factor: None,
         animals: None,
         extras_truncated: false,
         server_secret: v.server_secret,
@@ -1608,13 +1642,19 @@ struct PendingAnimalRequest {
 }
 
 fn parse_animal_request_start(e: &BytesStart<'_>) -> PendingAnimalRequest {
-    let PendingVehicleRequest {
-        sub_action,
-        request,
-    } = parse_vehicle_request_start(e);
+    let mut request = into_animal_request(parse_vehicle_request_start(e).request);
+    let mut sub_action = None;
+    for (key, val) in attribute_pairs(e) {
+        match key.as_str() {
+            "subAction" => sub_action = AnimalSubAction::from_xml_str(&val),
+            "buyNowFactor" => request.buy_now_factor = parse_f64_opt(&val),
+            "bidFactor" => request.bid_factor = parse_f64_opt(&val),
+            _ => {}
+        }
+    }
     PendingAnimalRequest {
         sub_action,
-        request: into_animal_request(request),
+        request,
     }
 }
 

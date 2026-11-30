@@ -136,6 +136,9 @@ pub struct ServerHandshake {
     /// Capability gate for the Stage 4 cross-server animal market (Spec Section 3.7).
     #[serde(default)]
     pub animals_supported: bool,
+    /// Capability gate for cross-server animal auctions (Spec Section 3.8), only used with `animals_supported`.
+    #[serde(default)]
+    pub animal_auctions_supported: bool,
     /// Optional maintenance / restart / info notice (Spec Section 3.1.3).
     #[serde(default)]
     pub notice: Option<ServerNotice>,
@@ -738,8 +741,82 @@ pub struct VehicleStateResponse {
     pub server_secret: Option<ServerSecret>,
 }
 
-/// Animal market sub-actions are the same as the vehicle market's (Spec Section 3.7).
-pub type AnimalSubAction = VehicleSubAction;
+/// Outgoing Stage 4 animal market action types (`write/animalAction_*.xml` -> `POST /api/v1/animals/actions`):
+/// the vehicle market's (Spec Section 3.7) plus `PLACE_BID` for online auctions (Spec Section 3.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AnimalSubAction {
+    CreateListing,
+    CancelListing,
+    BuyListing,
+    PlaceBid,
+    AckSettlement,
+    RequestSync,
+}
+
+impl AnimalSubAction {
+    pub fn from_xml_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "CREATE_LISTING" => Some(Self::CreateListing),
+            "CANCEL_LISTING" => Some(Self::CancelListing),
+            "BUY_LISTING" => Some(Self::BuyListing),
+            "PLACE_BID" => Some(Self::PlaceBid),
+            "ACK_SETTLEMENT" => Some(Self::AckSettlement),
+            "REQUEST_SYNC" => Some(Self::RequestSync),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateListing => "CREATE_LISTING",
+            Self::CancelListing => "CANCEL_LISTING",
+            Self::BuyListing => "BUY_LISTING",
+            Self::PlaceBid => "PLACE_BID",
+            Self::AckSettlement => "ACK_SETTLEMENT",
+            Self::RequestSync => "REQUEST_SYNC",
+        }
+    }
+
+    /// `REQUEST_SYNC` and `ACK_SETTLEMENT` run in the background and are not shown to the player.
+    pub fn is_silent(self) -> bool {
+        matches!(self, Self::RequestSync | Self::AckSettlement)
+    }
+}
+
+/// Lowest start factor of an online animal auction (Spec Section 3.8; factors of the local dealer value).
+pub const ANIMAL_AUCTION_START_FACTOR_MIN: f64 = 0.50;
+/// Highest start factor of an online animal auction (Spec Section 3.8).
+pub const ANIMAL_AUCTION_START_FACTOR_MAX: f64 = 1.50;
+/// Highest buy-now factor and highest bid (Spec Section 3.8).
+pub const ANIMAL_AUCTION_FACTOR_MAX: f64 = 2.50;
+/// Minimum raise over the highest bid, also the minimum gap between start and buy-now price.
+pub const ANIMAL_AUCTION_MIN_INCREMENT: f64 = 0.05;
+/// Allowed real-time durations of an online animal auction in hours (Spec Section 3.8).
+pub const ANIMAL_AUCTION_DURATIONS_HOURS: [i32; 4] = [6, 12, 24, 48];
+/// A bid accepted with less time left moves the end to this many seconds after the bid.
+pub const ANIMAL_AUCTION_LATE_BID_SECS: i64 = 300;
+/// Reason the client answers auction actions with while the backend offers no auctions (Spec Section 3.8).
+pub const ANIMAL_AUCTIONS_NOT_SUPPORTED_REASON: &str = "AUCTIONS_NOT_SUPPORTED";
+/// Tolerance for factor comparisons: the mod writes rounded floats.
+pub const ANIMAL_FACTOR_EPSILON: f64 = 1e-6;
+
+/// `true` when `factor` lies in `min..=max` within [`ANIMAL_FACTOR_EPSILON`].
+pub fn animal_factor_in_range(factor: f64, min: f64, max: f64) -> bool {
+    factor.is_finite() && factor >= min - ANIMAL_FACTOR_EPSILON && factor <= max + ANIMAL_FACTOR_EPSILON
+}
+
+/// `true` when start, buy-now and duration of a new online auction keep the limits of Spec Section 3.8.
+pub fn is_valid_animal_auction(start_factor: f64, buy_now_factor: f64, duration_hours: i32) -> bool {
+    animal_factor_in_range(start_factor, ANIMAL_AUCTION_START_FACTOR_MIN, ANIMAL_AUCTION_START_FACTOR_MAX)
+        && (buy_now_factor.abs() <= ANIMAL_FACTOR_EPSILON
+            || animal_factor_in_range(
+                buy_now_factor,
+                start_factor + ANIMAL_AUCTION_MIN_INCREMENT,
+                ANIMAL_AUCTION_FACTOR_MAX,
+            ))
+        && ANIMAL_AUCTION_DURATIONS_HOURS.contains(&duration_hours)
+}
 
 /// Largest herd per listing (Spec Section 3.7).
 pub const MAX_ANIMALS_PER_LISTING: i64 = 250;
@@ -823,6 +900,12 @@ pub struct AnimalActionRequest {
     pub duration_hours: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_ids: Option<String>,
+    /// `CREATE_LISTING` with `saleMode="AUCTION"`: buy-now factor, `0` = none (Spec Section 3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buy_now_factor: Option<f64>,
+    /// `PLACE_BID`: the bid as a factor of the local dealer value (Spec Section 3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bid_factor: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animals: Option<AnimalsDto>,
     /// The `<animals>` element had more extra attributes than [`MAX_ANIMAL_EXTRAS`] (the rest was dropped).
@@ -834,17 +917,66 @@ pub struct AnimalActionRequest {
 }
 
 impl AnimalActionRequest {
-    /// Checks the limits before anything is sent, so a broken snapshot gets a `REJECTED` result
-    /// (`INVALID_REQUEST`) and the mod releases its escrow (Spec Section 3.7).
-    pub fn local_rejection_reason(&self) -> Option<&'static str> {
-        if self.sub_action != AnimalSubAction::CreateListing {
-            return None;
-        }
-        match self.animals.as_ref() {
-            Some(animals) if animals.is_valid() && !self.extras_truncated => None,
-            _ => Some("INVALID_REQUEST"),
+    /// `true` for `CREATE_LISTING` with `saleMode="AUCTION"` (Spec Section 3.8).
+    pub fn is_auction_listing(&self) -> bool {
+        self.sub_action == AnimalSubAction::CreateListing
+            && self
+                .sale_mode
+                .as_deref()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("AUCTION"))
+    }
+
+    /// Checks the limits before anything is sent, so a broken snapshot or bid gets a `REJECTED`
+    /// result and the mod releases its escrow or bid reservation (Spec Sections 3.7 and 3.8).
+    /// `auctions_supported` is the backend's `animal_auctions_supported` flag.
+    pub fn local_rejection_reason(&self, auctions_supported: bool) -> Option<&'static str> {
+        match self.sub_action {
+            AnimalSubAction::CreateListing => {
+                let auction = self.is_auction_listing();
+                if auction && !auctions_supported {
+                    return Some(ANIMAL_AUCTIONS_NOT_SUPPORTED_REASON);
+                }
+                if !self.animals.as_ref().is_some_and(AnimalsDto::is_valid) || self.extras_truncated {
+                    return Some("INVALID_REQUEST");
+                }
+                let auction_ok = || {
+                    is_valid_animal_auction(
+                        self.price_factor.unwrap_or(f64::NAN),
+                        self.buy_now_factor.unwrap_or(0.0),
+                        self.duration_hours.unwrap_or(0),
+                    )
+                };
+                (auction && !auction_ok()).then_some("INVALID_REQUEST")
+            }
+            AnimalSubAction::PlaceBid => {
+                if !auctions_supported {
+                    return Some(ANIMAL_AUCTIONS_NOT_SUPPORTED_REASON);
+                }
+                let has_listing = self.remote_id.as_deref().is_some_and(|r| !r.trim().is_empty());
+                let bid_ok = self.bid_factor.is_some_and(|f| {
+                    animal_factor_in_range(f, ANIMAL_AUCTION_START_FACTOR_MIN, ANIMAL_AUCTION_FACTOR_MAX)
+                });
+                (!has_listing || !bid_ok).then_some("INVALID_REQUEST")
+            }
+            _ => None,
         }
     }
+}
+
+/// Auction state of an online animal listing with `saleMode="AUCTION"` (Spec Section 3.8).
+/// `high_bid_server_id` / `high_bid_farm_id` are only filled for the savegame holding the highest bid.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnimalAuctionDto {
+    pub start_factor: f64,
+    /// `0` = no buy-now price.
+    pub buy_now_factor: f64,
+    pub buy_now_available: bool,
+    /// `0` = no bid yet.
+    pub high_factor: f64,
+    pub bid_count: i64,
+    pub high_bid_server_id: String,
+    pub high_bid_farm_id: i32,
 }
 
 /// Open online animal listing (`<listings><listing>`). Other savegames' `seller_server_id` and
@@ -862,6 +994,9 @@ pub struct OnlineAnimalListingDto {
     pub remaining_seconds: i64,
     pub status: String,
     pub animals: AnimalsDto,
+    /// Only for `sale_mode == "AUCTION"` (Spec Section 3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auction: Option<AnimalAuctionDto>,
 }
 
 /// Result of one animal action (`<actionResults><result>`).
@@ -881,7 +1016,8 @@ pub struct AnimalActionResultDto {
     pub animals: Option<AnimalsDto>,
 }
 
-/// Animal market settlement (`<settlements><settlement>`): `LISTING_SOLD`, `LISTING_BOUGHT`, `LISTING_EXPIRED`.
+/// Animal market settlement (`<settlements><settlement>`): `LISTING_SOLD`, `LISTING_BOUGHT`,
+/// `LISTING_EXPIRED` and, for auctions, `BID_REFUND` (Spec Section 3.8).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnimalSettlementDto {
@@ -900,6 +1036,12 @@ pub struct AnimalSettlementDto {
     pub buyer_name: String,
     /// `LISTING_BOUGHT`; else `""`.
     pub seller_name: String,
+    /// `BID_REFUND`: `action_id` of the refunded `PLACE_BID`; else `""`.
+    #[serde(default)]
+    pub bid_action_id: String,
+    /// `BID_REFUND`: `OUTBID`, `RAISED`, `AUCTION_ENDED` or `CANCELLED`; else `""`.
+    #[serde(default)]
+    pub reason: String,
     /// `LISTING_BOUGHT`, `LISTING_EXPIRED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animals: Option<AnimalsDto>,
