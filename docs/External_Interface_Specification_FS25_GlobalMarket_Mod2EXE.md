@@ -63,8 +63,8 @@ All paths are relative to `.../FarmingSimulator2025/modSettings/FS25_GlobalMarke
 | `write/contractAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="contractAction"`):** outgoing stage 2 action (`CREATE_*`, `CANCEL_*`, `ACCEPT_CONTRACT`, `DELIVER_CONTRACT`, `BUY_OFFER`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
 | `read/gmVehicleSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="vehicleData"`, stage 3, client `0.9.17`+):** incoming online vehicle listings, action acks and `settlements` of the used vehicle market (see 3.6). Read and deleted by the same `1000 ms` poll. Own file name class like `gmContractSync_*` (retention limit `32` unread files, `MAX_RETAINED_VEHICLE_SYNC_FILES`). |
 | `write/vehicleAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="vehicleAction"`, stage 3, client `0.9.17`+):** outgoing vehicle market action (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
-| `read/gmAnimalSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="animalData"`, stage 4, draft):** incoming online animal listings, action acks and `settlements` of the animal market (see 3.7). Read and deleted by the same `1000 ms` poll. Own file name class like `gmVehicleSync_*` (retention limit `32` unread files). |
-| `write/animalAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="animalAction"`, stage 4, draft):** outgoing animal market action (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
+| `read/gmAnimalSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="animalData"`, stage 4, draft):** incoming online animal listings, action acks and `settlements` of the animal market (see 3.7, auctions 3.8). Read and deleted by the same `1000 ms` poll. Own file name class like `gmVehicleSync_*` (retention limit `32` unread files). |
+| `write/animalAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="animalAction"`, stage 4, draft):** outgoing animal market action (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `PLACE_BID` (auctions, 3.8), `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
 
 ### 1.3 Binding File I/O Rules for Rust (`GlobalMarketClient`) & Lua
 1. **Atomic writes through `.staging/` (no half-read files, no `getFiles` races):**
@@ -167,6 +167,7 @@ sequenceDiagram
   * `globalMarketOnline#contractsSupported` (`bool`, optional, default `"false"`): capability flag for stage 2 (`FS25_GlobalMarket v0.9.9.34+`). Only if the running client explicitly reports `contractsSupported="true"` does the mod enable cross-server online contracts and direct offers (protection against old clients `<= 0.9.11`, which silently delete unknown `write/*.xml` files).
   * `globalMarketOnline#vehiclesSupported` (`bool`, optional, default `"false"`): capability flag for stage 3 (cross-server used vehicle market, see 3.6, `FS25_GlobalMarket#36`). The client reports `"true"` only while it is connected and the backend reports `vehicles_supported: true` (API `2.9.0`+). Only with `"true"` does the mod offer the "Online" switch in the listing dialog and write `write/vehicleAction_*.xml`; without the flag the vehicle market stays local.
   * `globalMarketOnline#animalsSupported` (`bool`, optional, default `"false"`, stage 4, draft): capability flag for the cross-server animal market (see 3.7). Same rule as `vehiclesSupported`: `"true"` only while the client is connected and the backend reports `animals_supported: true`.
+  * `globalMarketOnline#animalAuctionsSupported` (`bool`, optional, default `"false"`, draft): capability flag for online animal auctions (see 3.8). `"true"` only while the client is connected and the backend reports `animal_auctions_supported: true`; without it the mod lists online animals with a fixed price only.
   * `globalMarketOnline#marketSwitchSupported` (`bool`, optional, default `"false"`): capability flag for the in-game market switch (`FS25_GlobalMarket v0.11.0.22+`, see 3.1.2). Only with `"true"` and at least one `<profile>` in `<marketProfiles>` does the mod show the "Switch market" button; older clients without the flag are unaffected.
   * `globalMarketOnline.version` (`string`, required): version of the running `GlobalMarketClient`. Strictly numeric SemVer `MAJOR.MINOR.PATCH` such as `0.9.19` in the beta or `1.0.0` from the release on, or 4-part `MAJOR.MINOR.PATCH.BUILD`; missing segments are padded with `0` when Rust and Lua compare versions. The beta state is tracked separately in the client through `IS_BETA_BUILD`, so the Windows installers and the Lua version parser stay strictly numeric.
   * `globalMarketOnline.minVersion` (`string`, required – **tier 1: mandatory update**): hard minimum client version set by the backend in the handshake (`/api/v1/meta/status` -> `min_exe_version`).
@@ -577,7 +578,7 @@ The flow deliberately matches the used vehicle market (3.6): the same sub-action
 * **Server secret (as in 3.5 / 3.6):** the same savegame registration and the same secret for all three boards. `<serverIdentity>` also appears in every `gmAnimalSync_*.xml` as long as the mod has not sent the secret itself. The mod sends `REQUEST_SYNC` as soon as it becomes data host **and** as soon as `animalsSupported` switches to `true`.
 * **Foreign ids (masking, as in 3.6):** on foreign listings `sellerServerId` and `createActionId` are empty (`""`). Lua treats listings with a non-empty `sellerServerId` as its own.
 * **A missing `<listings>` leaves the board in Lua unchanged, an empty `<listings>` clears it** (as in 3.6). Files with results only must not contain an empty `<listings>`.
-* **Local or online:** when listing, the player chooses "Local" (in-game months, no bridge traffic) or "Online". Local NPC dealers never touch online listings. Online auctions are **not** part of this section; `saleMode` is always `FIXED`, `AUCTION` stays reserved and gets its own issue.
+* **Local or online:** when listing, the player chooses "Local" (in-game months, no bridge traffic) or "Online". Local NPC dealers never touch online listings. Online auctions (`saleMode="AUCTION"`) are described in 3.8; without `animalAuctionsSupported` `saleMode` is always `FIXED`.
 * **Animal system mods** (e.g. EAS, RealisticLivestock): for now the animal market is switched off there, locally and online; Lua writes no `animalAction` files. Support is planned (`D-S-Agrarservice/FS25_GlobalMarket#55`); they are excluded only because the integration is not done yet.
   * The limits of this section follow the base game: `AnimalCluster` clamps `age` to `0..60` months on load and on aging and sends it with 6 bits in multiplayer. With the integration of such mods, the `<animals>` format and its limits (age, herd size, extra values) are extended together in this spec, the client and the backend.
 * **Rejection reasons (`reason`):** as in 3.6 (`INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING`, `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED`, `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED`); from the client `SERVER_SECRET_INVALID`, `ANIMALS_NOT_SUPPORTED`, `INVALID_REQUEST` (limits above exceeded).
@@ -627,6 +628,64 @@ The flow deliberately matches the used vehicle market (3.6): the same sub-action
    * The backend accepts any `subType` matching `^[A-Z][A-Z0-9_]{0,63}$` (pack and mod breeds); there is no list of known breeds. Lua filters.
    * At most `250` animals per listing (`numAnimals`).
    * `gmAnimalSync_*` is its own file name class with its own retention limit of `32` unread files, like `gmVehicleSync_*`.
+
+### 3.8 Cross-Server Animal Auctions (extension of 3.7)
+
+> **Status:** draft by the mod side (2026-11-30), not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#57`. Client: `D-S-Agrarservice/GlobalMarketClient#7`. Backend: `D-S-Agrarservice/GlobalMarketServer#28`. The local animal auctions are finished in the mod from `FS25_GlobalMarket v0.11.0.15` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through its own capability `globalMarketOnline#animalAuctionsSupported="true"`, so a backend can offer fixed-price animal listings (3.7) without auctions: the client sets the flag only while it is connected and the backend reports `animal_auctions_supported: true` in `/api/v1/meta/status` (default `false`). Without the flag Lua offers online animal listings with a fixed price only.
+
+Auctions use the files, sub-actions, escrow, reconciliation, settlements and the server secret of 3.7. Only the differences are described here. The rules are those of the local animal auctions; the backend runs the auction, because bidders on several servers bid at the same time.
+
+* **Rules (all values are factors relative to the local dealer value, as in 3.7):**
+  * `startFactor` `0.50..1.50`; `buyNowFactor` `0` (none) or `startFactor + 0.05 .. 2.50`; `durationHours` `6`, `12`, `24` or `48` (real time).
+  * Minimum bid: `startFactor` without a bid, otherwise `highFactor + 0.05`. Highest possible bid `2.50`. While the buy-now price is available (no bid has reached it), a bid must stay below `buyNowFactor`; buy-now is a `BUY_LISTING` (see below).
+  * **Late bids:** a bid accepted with less than `300 s` left moves the end to `300 s` after this bid, so other bidders can still react.
+  * An auction with bids cannot be withdrawn (`CANCEL_LISTING` -> `REJECTED`, `reason="AUCTION_HAS_BIDS"`). Without a bid it ends with `LISTING_EXPIRED` (animals back to the seller).
+  * Only players bid. The NPC bidders of the local auctions stay local. A farm can bid on auctions of other farms of its own server, not on its own (`OWN_LISTING`).
+  * At most `20` active bids per farm (`LIMIT_REACHED`); auction listings count towards the `20` open online animal listings per farm of 3.7.
+* **Listing (`CREATE_LISTING`):** `saleMode="AUCTION"`, `priceFactor` = start factor, optional `buyNowFactor`, `durationHours` from the list above, `<animals>` as in 3.7.
+* **Bidding (new sub-action `PLACE_BID`):** `remoteId`, `bidFactor`, `farmId`, `farmName`. Every accepted bid stands on its own. To raise, the farm sends a new `PLACE_BID`; its earlier bid then ends with `BID_REFUND` (`reason="RAISED"`); until that refund Lua holds both amounts. Results: `ACCEPTED` (with the new `remainingSeconds`) or `REJECTED` with `BID_TOO_LOW`, `EXPIRED`, `LISTING_NOT_FOUND`, `OWN_LISTING`, `LIMIT_REACHED`, `NOT_AN_AUCTION` or `INVALID_REQUEST` (bid at or above an available buy-now price, outside the range).
+* **Buy-now (`BUY_LISTING` on an auction):** only while the buy-now price is available, otherwise `REJECTED` with `reason="BUY_NOW_UNAVAILABLE"`. Ends the auction at once at `buyNowFactor`; all open bids end with `BID_REFUND` (`reason="AUCTION_ENDED"`).
+* **Money on the bidder's server:** Lua reserves the amount of the bid (`bidFactor` x local dealer value) when it sends `PLACE_BID` or a buy-now `BUY_LISTING`, takes it into escrow on `ACCEPTED` and releases the reservation on `REJECTED`. Money comes back **only** through `BID_REFUND`; the win comes **only** through `LISTING_BOUGHT` (`buyActionId` = `actionId` of the winning `PLACE_BID` or of the buy-now `BUY_LISTING`, `priceFactor` = winning factor). If the `ACCEPTED` result was lost, Lua charges the amount with `LISTING_BOUGHT` and ignores a `BID_REFUND` without escrow. **Every accepted bid ends with exactly one settlement: `BID_REFUND` or `LISTING_BOUGHT`.**
+* **Delivery to the winner:** into the pickup box at the animal dealer, without transport fee (as with the local auctions). The choice of 3.7 (barn or pickup) does not exist for auctions.
+* **Seller:** `LISTING_SOLD` with `priceFactor` = winning factor (seller server pays `priceFactor` x its own escrow dealer value), `LISTING_EXPIRED` without a bid.
+* **Board (`<listing>` with `saleMode="AUCTION"`):** additional attributes `startFactor`, `buyNowFactor` (`0` = none), `buyNowAvailable` (`bool`), `highFactor` (`0` = no bid yet), `bidCount`, `highBidServerId` and `highBidFarmId`. `priceFactor` carries the current factor (highest bid, otherwise start). **Masking:** `highBidServerId` / `highBidFarmId` are filled only on the server whose farm holds the highest bid, elsewhere `""` / `0`, like the seller ids in 3.6.
+* **New settlement `BID_REFUND`:** `settlementId` (`as_...`), `targetServerId`, `targetFarmId`, `remoteId`, `bidActionId` (the `actionId` of the refunded bid), `priceFactor` (factor of the refunded bid), `reason` (`OUTBID`, `RAISED`, `AUCTION_ENDED`, `CANCELLED` when the backend removes the auction). No `<animals>`. Delivered until `ACK_SETTLEMENT` and acknowledged after saving, like every other settlement.
+* **New reasons:** `BID_TOO_LOW`, `AUCTION_HAS_BIDS`, `BUY_NOW_UNAVAILABLE`, `NOT_AN_AUCTION`.
+* **JSON mapping (Client <-> Backend):** as in 3.7 (camelCase attribute = snake_case field): `start_factor`, `buy_now_factor`, `buy_now_available`, `high_factor`, `bid_count`, `high_bid_server_id`, `high_bid_farm_id`, `bid_factor`; settlement fields `bid_action_id` and `reason`.
+
+1. **Outgoing actions (`write/animalAction_<date>_<seq>.xml`):**
+   ```xml
+   <?xml version="1.0" encoding="utf-8" standalone="no"?>
+   <gmDataSync action="animalAction">
+       <request subAction="CREATE_LISTING" actionId="a3f901c48b2e7d10_17000_3" serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" farmId="1" farmName="Hof Meier [Dedi EU]" saleMode="AUCTION" priceFactor="0.80" buyNowFactor="1.60" durationHours="24">
+           <animals subType="COW_HOLSTEIN" type="COW" numAnimals="12" age="30" health="100" reproduction="60" />
+       </request>
+       <request subAction="PLACE_BID" actionId="a3f901c48b2e7d10_17000_4" serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" farmId="2" farmName="Nordhof [Dedi EU]" remoteId="a_512" bidFactor="1.05" />
+   </gmDataSync>
+   ```
+
+2. **Incoming sync (`read/gmAnimalSync_<ts>_<seq>.xml`):**
+   ```xml
+   <?xml version="1.0" encoding="utf-8" standalone="no"?>
+   <gmDataSync action="animalData">
+       <listings>
+           <listing remoteId="a_512" createActionId="" saleMode="AUCTION" sellerServerId="" sellerFarmId="3" sellerName="Südhof" priceFactor="1.05" startFactor="0.80" buyNowFactor="1.60" buyNowAvailable="true" highFactor="1.05" bidCount="3" highBidServerId="a3f901c48b2e7d10" highBidFarmId="2" remainingSeconds="5400" status="OPEN">
+               <animals subType="COW_HOLSTEIN" type="COW" numAnimals="12" age="30" health="100" reproduction="60" />
+           </listing>
+       </listings>
+       <actionResults>
+           <result actionId="a3f901c48b2e7d10_17000_4" subAction="PLACE_BID" status="ACCEPTED" reason="" remoteId="a_512" createActionId="" remainingSeconds="5400" />
+       </actionResults>
+       <settlements>
+           <settlement settlementId="as_77" type="BID_REFUND" targetServerId="a3f901c48b2e7d10" targetFarmId="1" remoteId="a_512" createActionId="" buyActionId="" bidActionId="a3f901c48b2e7d10_16000_9" priceFactor="1.00" reason="OUTBID" buyerName="" sellerName="Südhof" />
+       </settlements>
+   </gmDataSync>
+   ```
+
+3. **Open points (for client and backend):**
+   * Is the late-bid rule (`300 s`) fine for the backend, or does it prefer another value?
+   * Limit of `20` active bids per farm.
+   * Should the backend also refund a farm's earlier bid as `BID_REFUND` with `reason="RAISED"` (proposal above), or keep one bid per farm and only report the new amount? The proposal keeps every bid independent, so no answer can be lost between raise and outbid.
 
 ---
 
@@ -691,4 +750,4 @@ Market keys (`X-Market-Token`) for tiers 1 to 3 and savegame secrets are **never
 
 The XML parser in `GlobalMarketSync.lua` and the streaming parser in `src-tauri/src/bridge/xml.rs` dispatch on the root attribute `<gmDataSync action="...">`. The client skips unknown `action` values through `IncomingPacket::IgnoredUnknownAction` and removes the file from `write/`.
 
-The same `read/` and `write/` folder structure therefore carries every trading area without changes to the atomic file transport: market data (3.3), transactions (3.4), contracts (`contractData`, 3.5), used vehicles (`vehicleData`, 3.6) and animals (`animalData`, 3.7, draft). Online auctions are planned as a later extension and will get their own section.
+The same `read/` and `write/` folder structure therefore carries every trading area without changes to the atomic file transport: market data (3.3), transactions (3.4), contracts (`contractData`, 3.5), used vehicles (`vehicleData`, 3.6) and animals (`animalData`, 3.7, with online auctions in 3.8, drafts).
