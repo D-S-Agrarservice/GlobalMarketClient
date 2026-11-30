@@ -1,36 +1,37 @@
-# GlobalMarket – Externe Schnittstellen-Spezifikation & Datenverkehr: Lua <-> Rust Client XML-Bridge
+# GlobalMarket – External Interface Specification & Data Flow: Lua <-> Rust Client XML Bridge
 
-Dieses Dokument ist die verbindliche technische Spezifikation für den Datenverkehr zwischen dem FS25 Lua-Mod (`FS25_GlobalMarket` bzw. zukünftigen `FS<YY>_GlobalMarket`-Editionen) und der offiziellen plattformübergreifenden Desktop-Applikation **`GlobalMarketClient`** (Repository `D-S-Agrarservice/GlobalMarketClient`, implementiert in **Rust + Tauri v2** für Windows, macOS & Linux / Steam Deck) inklusive Online-Backend (`gm.bydora.de`).
+This document is the binding technical specification for the data flow between the FS25 Lua mod (`FS25_GlobalMarket`, and future `FS<YY>_GlobalMarket` editions) and the official cross-platform desktop application **`GlobalMarketClient`** (repository `D-S-Agrarservice/GlobalMarketClient`, built with **Rust + Tauri v2** for Windows, macOS and Linux / Steam Deck), including the online backend (`gm.bydora.de`).
 
-> **Einzige Quelle:** Diese Datei im Client-Repo (`docs/`) ist die maßgebliche Fassung. Die frühere Kopie im Mod (`.agents/skills/lua/references/projects/FS25_GlobalMarket_EXE_Backend_Bridge.md`) verweist nur noch hierher. Änderungen an der Schnittstelle werden ausschließlich hier gepflegt.
+> **Single source of truth:** this file in the client repository (`docs/`) is the authoritative version. The former copy in the mod (`.agents/skills/lua/references/projects/FS25_GlobalMarket_EXE_Backend_Bridge.md`) only points here. Interface changes are maintained here and nowhere else.
 
-Da die Lua-Sandbox der GIANTS Engine aus Sicherheitsgründen keine direkten ausgehenden HTTP-, TCP- oder WebSocket-Verbindungen zulässt, erfolgt die gesamte Kommunikation zwischen Spiel und Desktop-Client asynchron und atomar über XML- und `.dds`-Dateien im lokalen `modSettings`-Ordner des Spielers.
+The GIANTS Engine Lua sandbox does not allow outgoing HTTP, TCP or WebSocket connections. All communication between the game and the desktop client therefore runs asynchronously and atomically through XML and `.dds` files in the player's local `modSettings` folder.
 
 ---
 
-## 1. Verzeichnisstruktur & Datei-I/O-Regeln
+## 1. Directory Layout & File I/O Rules
 
-### 1.1 Gemeinsames Austausch-Verzeichnis (`modSettings/FS25_GlobalMarket/`)
-Sämtliche Dateien der Schnittstelle liegen gebündelt in einem einzigen Ordner innerhalb des Benutzerprofils des Landwirtschafts-Simulators (`src-tauri/src/bridge/paths.rs`):
+### 1.1 Shared Exchange Directory (`modSettings/FS25_GlobalMarket/`)
+All interface files live in a single folder inside the Farming Simulator user profile (`src-tauri/src/bridge/paths.rs`):
 
-* **Windows (Standard & OneDrive `Documents` / `Dokumente`):**
+* **Windows (default and OneDrive `Documents`):**
   `%USERPROFILE%\Documents\My Games\FarmingSimulator2025\modSettings\FS25_GlobalMarket\`
-  *(sowie vorrangig `%OneDriveConsumer%` und `%OneDrive%`, falls OneDrive-Ordnersicherung aktiv ist)*
-* **macOS (Steam / GIANTS Standalone):**
+  *(`%OneDriveConsumer%` and `%OneDrive%` are checked first when OneDrive folder backup is active)*
+* **macOS (Steam / GIANTS standalone):**
   `~/Library/Application Support/FarmingSimulator2025/modSettings/FS25_GlobalMarket/`
-* **macOS (Mac App Store Sandbox-Container):**
+* **macOS (Mac App Store sandbox container):**
   `~/Library/Containers/com.giants-software.farmingsim25/Data/Library/Application Support/FarmingSimulator2025/modSettings/FS25_GlobalMarket/`
 * **Linux / SteamOS / Steam Deck (Steam Proton):**
   `<SteamLibrary>/steamapps/compatdata/2300320/pfx/drive_c/users/steamuser/Documents/My Games/FarmingSimulator2025/modSettings/FS25_GlobalMarket/`
-  *(inklusive Auswertung sekundärer Steam-Bibliotheken über `steamapps/libraryfolders.vdf`)*
+  *(secondary Steam libraries are found through `steamapps/libraryfolders.vdf`)*
 
 ```rust
-// Auszug aus src-tauri/src/bridge/paths.rs (Multi-OS & Multi-Edition Pfadauflösung)
+// Excerpt from src-tauri/src/bridge/paths.rs (multi-OS and multi-edition path resolution)
 pub struct BridgePaths {
-    pub game_edition: String,           // z. B. "FS25" (oder zukünftig "FS28")
-    pub profile_dir: PathBuf,           // .../FarmingSimulator2025 (oder eigener -profile Ordner)
+    pub game_edition: String,           // e.g. "FS25" (or "FS28" in the future)
+    pub profile_dir: PathBuf,           // .../FarmingSimulator2025 (or a custom -profile folder)
     pub bridge_root: PathBuf,           // .../modSettings/FS25_GlobalMarket
     pub online_xml_file: PathBuf,       // .../modSettings/FS25_GlobalMarket/globalMarketOnline.xml
+    pub mod_info_file: PathBuf,         // .../modSettings/FS25_GlobalMarket/modInfo.xml
     pub server_whitelist_file: PathBuf, // .../modSettings/FS25_GlobalMarket/server_whitelist.xml
     pub read_dir: PathBuf,              // .../modSettings/FS25_GlobalMarket/read
     pub write_dir: PathBuf,             // .../modSettings/FS25_GlobalMarket/write
@@ -40,106 +41,108 @@ pub struct BridgePaths {
 ```
 
 > [!IMPORTANT]
-> **Manuelle Verzeichnisauswahl & `-profile`-Fallback (`resolve_bridge_paths`):**
-> Viele Spieler nutzen verschobene Dokumenten-Ordner, eigene Laufwerke oder starten den LS25 mit dem Startparameter `-profile <Pfad>`. Der `GlobalMarketClient` bietet daher in den Einstellungen eine manuelle Ordnerauswahl, die wahlweise den Profilordner (`FarmingSimulator2025` bzw. Ordner mit `gameSettings.xml`), den Unterordner `modSettings` oder direkt `modSettings/FS25_GlobalMarket` akzeptiert und dauerhaft in `settings.json` speichert.
+> **Manual folder selection and `-profile` fallback (`resolve_bridge_paths`):**
+> Many players use moved document folders, other drives, or start FS25 with `-profile <path>`. The client settings therefore offer a manual folder picker. It accepts the profile folder (`FarmingSimulator2025`, or any folder containing `gameSettings.xml`), the `modSettings` subfolder, or `modSettings/FS25_GlobalMarket` directly, and stores the choice in `settings.json`.
 
-### 1.2 Übersicht aller Austausch-Dateien & Unterordner
+### 1.2 All Exchange Files & Subfolders
 
-Alle Pfade verstehen sich relativ zu `.../FarmingSimulator2025/modSettings/FS25_GlobalMarket/`:
+All paths are relative to `.../FarmingSimulator2025/modSettings/FS25_GlobalMarket/`:
 
-| Relativer Pfad | Richtung | Lebenszyklus & Zweck |
+| Relative path | Direction | Lifecycle & purpose |
 | :--- | :--- | :--- |
-| `globalMarketOnline.xml` | **Client -> Lua** | **Persistente Statusdatei** (Heartbeat, Backend-Verbindungsstatus, Client-Version, `minVersion`, optionales `latestVersion` sowie 3-Stufen-Markt-Branding). Wird vom Rust-Client alle `3–5 s` atomar aktualisiert und von Lua alle `2000 ms` gelesen (**nicht von Lua gelöscht!**). Bei einem internen Live-Markt-/Token-Wechsel bleibt die Datei bis zum atomaren Überschreiben durch den neuen Handshake bestehen (nur `read/` & `.staging/` werden geleert); beim echten Beenden des Clients, beim Ausschalten der Online-Verbindung oder beim Profilordner-Wechsel löscht der Client die Datei sofort (`remove_heartbeat_xml`). |
-| `logos/logo_<hash12>.dds` | **Client -> Lua** | **Gecachte Branding-Textur:** Vom Rust-Client aus `.webp`/`.png`/`.jpg`/`.dds` erzeugte GIANTS-konforme `512x256` `BC3/DXT5`-Textur inkl. 10 Mipmaps (`174.928 Bytes`), referenziert über `logoFile` in `globalMarketOnline.xml`. |
-| `.staging/stage_<pid>_<seq>.tmp` | **Client intern** | **Temporärer Staging-Ordner** außerhalb von `read/`, in dem der Rust-Client neue XML- und `.dds`-Dateien vollständig schreibt und flusht, bevor sie per `std::fs::rename` atomar ans Ziel verschoben werden. |
-| `modInfo.xml` | **Lua -> Client** | **Persistente Statusdatei** (Mod-Version, Mod-Hash & geladene Karte, siehe 3.1.1). Wird von Lua bei jedem Kartenstart auf jedem Spieler-PC neu geschrieben (nie auf `g_dedicatedServer`) und vom Client nur gelesen (**nicht vom Client gelöscht!**). |
-| `server_whitelist.xml` | **Lua (Server) -> Lokal** | Statische Referenzliste aller auf der geladenen Map registrierten FillTypes (wird beim Map-Start im Singleplayer bzw. auf dem Host/Dedicated Server erzeugt). |
-| `write/whitelist_<date>_<seq>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="updateWhitelist"`):** Wird vom aktiven Data-Host geschrieben, sobald er vom Server den Data-Host-Token erhält oder im Client live den Markt wechselt. **Client liest & löscht diese Datei.** |
-| `read/gmDataSync_<ts>[_<seq>].xml` | **Client -> Lua (Data-Host)** | **Transferdatei (`action="marketData"`):** Eingehende globale Marktdaten. Wird vom Data-Host alle `1000 ms` gepollt, chronologisch sortiert eingelesen und gelöscht. Der Rust-Client behält bei geschlossenem Spiel maximal die `3` neuesten Snapshots vor (`MAX_RETAINED_MARKET_SYNC_FILES = 3`) und räumt `read/` beim Beenden auf. |
-| `read/gmContractSync_<ts>[_<seq>].xml` | **Client -> Lua (Data-Host)** | **Transferdatei (`action="contractData"`):** Eingehende Online-Verträge, Direktangebote, Action-Acks (`actionResults`) und `settlements` (Stage 2). Wird vom selben `1000 ms`-Poll gelesen & gelöscht. Separate Dateinamensklasse, damit `MAX_RETAINED_MARKET_SYNC_FILES` niemals ungelesene Quittungen verdrängt. |
-| `write/transaction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="transaction"`):** Ausgehende Kauf-/Verkaufstransaktion in ganzen Litern. **Client liest, überträgt idempotent ans Backend & löscht diese Datei.** |
-| `write/marketSwitch_<date>_<seq>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="selectMarket"`, siehe 3.1.2):** Ingame-Marktwechsel des aktiven Data-Hosts auf ein im Client gespeichertes Marktprofil. **Client liest, prüft die Profil-ID & löscht diese Datei.** |
-| `write/contractAction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="contractAction"`):** Ausgehende Stage-2-Aktion (`CREATE_*`, `CANCEL_*`, `ACCEPT_CONTRACT`, `DELIVER_CONTRACT`, `BUY_OFFER`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **Client liest, sendet idempotent ans Backend & löscht diese Datei.** |
-| `read/gmVehicleSync_<ts>[_<seq>].xml` | **Client -> Lua (Data-Host)** | **Transferdatei (`action="vehicleData"`, Stage 3, ab Client `0.9.17`):** Eingehende Online-Fahrzeugangebote, Action-Acks und `settlements` des Gebrauchtfahrzeugmarkts (siehe 3.6). Wird vom selben `1000 ms`-Poll gelesen & gelöscht. Eigene Dateinamensklasse wie `gmContractSync_*` (eigene Aufbewahrungsgrenze von `32` ungelesenen Dateien), damit keine andere Bereinigung ungelesene Quittungen verdrängt. |
-| `write/vehicleAction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="vehicleAction"`, Stage 3, ab Client `0.9.17`):** Ausgehende Fahrzeugmarkt-Aktion (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **Client liest, sendet idempotent ans Backend & löscht diese Datei.** |
-| `read/gmAnimalSync_<ts>[_<seq>].xml` | **Client -> Lua (Data-Host)** | **Transferdatei (`action="animalData"`, Stage 4, Entwurf):** Eingehende Online-Tierangebote, Action-Acks und `settlements` des Tiermarkts (siehe 3.7). Wird vom selben `1000 ms`-Poll gelesen & gelöscht. Eigene Dateinamensklasse wie `gmVehicleSync_*`. |
-| `write/animalAction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="animalAction"`, Stage 4, Entwurf):** Ausgehende Tiermarkt-Aktion (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **Client liest, sendet idempotent ans Backend & löscht diese Datei.** |
+| `globalMarketOnline.xml` | **Client -> Lua** | **Persistent status file** (heartbeat, backend connection state, client version, `minVersion`, optional `latestVersion`, 3-tier market branding). The client rewrites it atomically every `3.5 s`; Lua reads it every `2000 ms` (**Lua never deletes it**). On an internal market or token switch the file stays until the new handshake overwrites it (only `read/` and `.staging/` are cleared). On a real client shutdown, when the online connection is switched off, or when the profile folder changes, the client deletes it immediately (`remove_heartbeat_xml`). |
+| `logos/logo_<hash12>.dds` | **Client -> Lua** | **Cached branding texture:** a GIANTS-compliant `512x256` `BC3/DXT5` texture with 10 mipmaps (`174,928 bytes`), converted by the client from `.webp` / `.png` / `.jpg` / `.dds` and referenced through `logoFile` in `globalMarketOnline.xml`. |
+| `.staging/stage_<pid>_<seq>.tmp` | **Client internal** | **Temporary staging folder** outside `read/`. The client writes and flushes new XML and `.dds` files here completely, then moves them atomically to their target with `std::fs::rename`. |
+| `modInfo.xml` | **Lua -> Client** | **Persistent status file** (mod version, mod hash and loaded map, see 3.1.1). Lua rewrites it on every map start on every player PC (never on `g_dedicatedServer`); the client only reads it (**the client never deletes it**). |
+| `server_whitelist.xml` | **Lua (server) -> local** | Static reference list of all fill types registered on the loaded map (created at map start in single player, or on the host / dedicated server). |
+| `write/whitelist_<date>_<seq>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="updateWhitelist"`):** written by the active data host as soon as it receives the data host token from the server, or after a live market switch in the client. **The client reads and deletes it.** |
+| `read/gmDataSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="marketData"`):** incoming global market data. The data host polls every `1000 ms`, reads the files in chronological order and deletes them. While the game is closed the client keeps at most the `3` newest snapshots (`MAX_RETAINED_MARKET_SYNC_FILES = 3`) and clears `read/` on exit. |
+| `read/gmContractSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="contractData"`):** incoming online contracts, direct offers, action acks (`actionResults`) and `settlements` (stage 2). Read and deleted by the same `1000 ms` poll. Separate file name class with its own retention limit of `32` unread files (`MAX_RETAINED_CONTRACT_SYNC_FILES`), so the market snapshot pruning never drops unread acks. |
+| `write/transaction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="transaction"`):** outgoing buy or sell transaction in whole liters. **The client reads it, sends it idempotently to the backend, and deletes it.** |
+| `write/marketSwitch_<date>_<seq>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="selectMarket"`, see 3.1.2):** in-game market switch of the active data host to a market profile saved in the client. **The client reads it, validates the profile id, and deletes it.** |
+| `write/contractAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="contractAction"`):** outgoing stage 2 action (`CREATE_*`, `CANCEL_*`, `ACCEPT_CONTRACT`, `DELIVER_CONTRACT`, `BUY_OFFER`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
+| `read/gmVehicleSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="vehicleData"`, stage 3, client `0.9.17`+):** incoming online vehicle listings, action acks and `settlements` of the used vehicle market (see 3.6). Read and deleted by the same `1000 ms` poll. Own file name class like `gmContractSync_*` (retention limit `32` unread files, `MAX_RETAINED_VEHICLE_SYNC_FILES`). |
+| `write/vehicleAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="vehicleAction"`, stage 3, client `0.9.17`+):** outgoing vehicle market action (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
+| `read/gmAnimalSync_<ts>[_<seq>].xml` | **Client -> Lua (data host)** | **Transfer file (`action="animalData"`, stage 4, draft):** incoming online animal listings, action acks and `settlements` of the animal market (see 3.7). Read and deleted by the same `1000 ms` poll. Own file name class like `gmVehicleSync_*` (retention limit `32` unread files). |
+| `write/animalAction_<date>_<id>.xml` | **Lua (data host) -> Client** | **Transfer file (`action="animalAction"`, stage 4, draft):** outgoing animal market action (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **The client reads it, sends it idempotently to the backend, and deletes it.** |
 
-### 1.3 Verbindliche Datei-I/O-Regeln für Rust (`GlobalMarketClient`) & Lua
-1. **Atomares Schreiben über `.staging/` (Schutz vor Halb-Lese-Zugriffen & `getFiles`-Races):**
-   Da Lua den Ordner `read/` alle `1000 ms` per `getFiles()` scannt und `globalMarketOnline.xml` alle `2000 ms` liest, darf niemals direkt in Zieldateien gestreamt oder eine `.tmp`-Datei innerhalb von `read/` abgelegt werden.
-   * **Umsetzung in Rust (`atomic_write_utf8_no_bom`):** Datei vollständig in `.staging/stage_<pid>_<seq>.tmp` schreiben, per `file.sync_all()` auf den Datenträger flushen, Handle schließen und anschließend per `std::fs::rename(&tmp_path, target_path)` atomar ans Ziel verschieben (inkl. bis zu `5x 40 ms` Retry, falls die GIANTS Engine `globalMarketOnline.xml` unter Windows für wenige Millisekunden sperrt).
-2. **Encoding zwingend UTF-8 OHNE BOM:**
-   Der C++-XML-Parser der GIANTS Engine verweigert Dateien mit UTF-8 Byte Order Mark (`0xEF 0xBB 0xBF`). Rust-Strings (`&str`) sind nativ UTF-8 ohne BOM; zusätzlich entfernt der Writer vor dem Schreiben jedes führende `\u{FEFF}` (`debug_assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]))`).
-3. **Invariante Zahlenformatierung & 32-Bit-Integer-Clamping:**
-   Fließkommazahlen werden sprachunabhängig mit Dezimalpunkt formatiert (`format!("{trend:.2}")`). Ganzzahlige Liter-Bestände (`fillLevel`, `greatDemandRemaining`) werden vor dem XML-Export auf `0..=i32::MAX` (`2_147_483_647`) begrenzt, da `XMLFile:getInt()` in der GIANTS Engine vorzeichenbehaftete 32-Bit-Integer liest.
-4. **Polymorphes Wildcard-Routing im `write/`-Ordner:**
-   Der Rust-Watcher (`notify`-Filesystem-Events + `1 s` Polling-Fallback) verarbeitet alle `*.xml`-Dateien in `write/`, wertet per `quick-xml` das Root-Attribut `<gmDataSync action="...">` aus (`updateWhitelist` vs. `transaction`, unbekannte Actions werden ignoriert) und löscht die Datei nach Übernahme sofort (`std::fs::remove_file`).
+### 1.3 Binding File I/O Rules for Rust (`GlobalMarketClient`) & Lua
+1. **Atomic writes through `.staging/` (no half-read files, no `getFiles` races):**
+   Lua scans `read/` every `1000 ms` with `getFiles()` and reads `globalMarketOnline.xml` every `2000 ms`. The client must therefore never stream into a target file and never place a `.tmp` file inside `read/`.
+   * **Rust implementation (`atomic_write_utf8_no_bom`):** write the complete file to `.staging/stage_<pid>_<seq>.tmp`, flush it to disk with `file.sync_all()`, close the handle, then move it atomically with `std::fs::rename(&tmp_path, target_path)`. The rename is retried up to `5x 40 ms` in case the GIANTS Engine locks `globalMarketOnline.xml` on Windows for a few milliseconds.
+2. **Encoding: UTF-8 WITHOUT BOM, always:**
+   The GIANTS Engine C++ XML parser rejects files with a UTF-8 byte order mark (`0xEF 0xBB 0xBF`). Rust strings (`&str`) are UTF-8 without BOM; the writer also strips any leading `\u{FEFF}` before writing (`debug_assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]))`).
+3. **Locale-independent number formatting & 32-bit integer clamping:**
+   Floats are written with a decimal point regardless of the system locale (`format!("{trend:.2}")`). Integer liter amounts (`fillLevel`, `greatDemandRemaining`) are clamped to `0..=i32::MAX` (`2_147_483_647`) before export, because `XMLFile:getInt()` in the GIANTS Engine reads signed 32-bit integers.
+4. **Wildcard routing in `write/`:**
+   The client watcher (`notify` file system events plus a `1 s` polling fallback) handles every `*.xml` file in `write/`. It reads the root attribute `<gmDataSync action="...">` with `quick-xml` (`updateWhitelist`, `transaction`, `selectMarket`, `contractAction`, `vehicleAction`; `animalAction` follows with stage 4; unknown actions are ignored).
+   * The file is deleted after successful processing (`std::fs::remove_file`).
+   * If the backend is unreachable, the file stays in `write/` and is sent again on the next attempt. Repeated sends are safe because every transaction and action carries an idempotent id.
 
 ---
 
-## 2. Rollenverteilung & Netzwerk-Topologie (SP / MP-Host / Dedicated Server)
+## 2. Roles & Network Topology (SP / MP Host / Dedicated Server)
 
-Der Desktop-Client (`GlobalMarketClient`) läuft **ausschließlich auf Spieler-PCs** (niemals auf einem gemieteten Dedicated Server). Damit ein Dedicated Server dennoch vollumfänglich am Online-Markt teilnehmen kann, nutzt `FS25_GlobalMarket` ein **dynamisches Data-Host-Token-System**:
+The desktop client (`GlobalMarketClient`) runs **only on player PCs**, never on a rented dedicated server. So that a dedicated server can still take part in the online market, `FS25_GlobalMarket` uses a **dynamic data host token**:
 
-* **Szenario A – Singleplayer & Lokal gehosteter Multiplayer (Listen-Server):**
-  Der Spieler-PC ist gleichzeitig `Server` und `Client` (`"LOCAL_HOST"`). Läuft auf diesem PC der `GlobalMarketClient` mit aktiver Backend-Verbindung, übernimmt er direkt die Rolle des `Data-Host`.
-* **Szenario B – Dedicated Server mit Spieler-Data-Host:**
-  Auf dem Dedicated Server selbst läuft kein Desktop-Client (`g_dedicatedServer ~= nil` überspringt jedes lokale Datei-Polling). Sobald sich ein MP-Client verbindet, auf dessen PC der `GlobalMarketClient` aktiv läuft und `isConnected="true"` meldet, sendet dieser `ExeStatusEvent` an den Server. Der Dedicated Server weist diesem Client per `SyncMarketWhitelistEvent(serverWhitelist, true)` den **Data-Host-Token** zu (`isDataHost = true`, **Grünes HUD-Icon**).
-  * **Standby, Token-Entzug & Failover:** Verbinden sich weitere Spieler mit laufendem Client, bleiben diese im **Standby-Modus** (**Oranges HUD-Icon**). Wechselt die Data-Host-Rolle (z. B. Disconnect, Client-Beendigung oder Übernahme), entzieht der Server einem bisherigen Remote-Data-Host den Token explizit via `SyncMarketWhitelistEvent(nil, false)` und vergibt ihn nahtlos an den nächsten verfügbaren Standby-Client – oder stellt bei `0` verbleibenden Clients verlustfrei die gesicherten lokalen Offline-Bestände wieder her (`restoreOfflineMarketState`).
-  * **Live-Marktwechsel zur Laufzeit (Quick-Switch):** Wechselt der aktive Data-Host im `GlobalMarketClient` über den Schnell-Umschalter das Marktprofil (`marketName` / `isPrivateMarket`), meldet Lua die Änderung sofort per `ExeStatusEvent` an den Server (`updateActiveDataHostBranding`). Der Server aktualisiert den Markt-Header für alle Spieler und stößt automatisch einen erneuten Whitelist-Export (`write/whitelist_*.xml`) an, damit der neu gewählte Zielmarkt umgehend alle FillTypes der laufenden Map erhält.
-  * **Mitspieler ohne eigenen Client:** Alle anderen Spieler auf dem Server sehen denselben synchronisierten Online-Markt (inkl. Privatmarkt-Namen im Header und autoritativ vom Server berechneten Map-Spy-Preisen) und handeln regulär. Der Dedicated Server prüft und bucht jede Transaktion autoritativ und leitet den Export-Auftrag per `SellBuyMarketGlobalMarketEvent` (`ACTION_EXPORT_TX`) an den aktiven Data-Host weiter.
+* **Scenario A – single player and locally hosted multiplayer (listen server):**
+  The player PC is both `server` and `client` (`"LOCAL_HOST"`). If `GlobalMarketClient` runs on this PC with an active backend connection, it becomes the `data host` directly.
+* **Scenario B – dedicated server with a player as data host:**
+  No desktop client runs on the dedicated server itself (`g_dedicatedServer ~= nil` skips all local file polling). As soon as an MP client connects whose PC runs `GlobalMarketClient` and reports `isConnected="true"`, it sends `ExeStatusEvent` to the server. The dedicated server assigns the **data host token** to that client with `SyncMarketWhitelistEvent(serverWhitelist, true)` (`isDataHost = true`, **green HUD icon**).
+  * **Standby, token withdrawal & failover:** further players with a running client stay in **standby** (**orange HUD icon**). When the data host role changes (disconnect, client shutdown, takeover), the server explicitly withdraws the token from the previous remote data host with `SyncMarketWhitelistEvent(nil, false)` and hands it to the next available standby client. With `0` clients left, it restores the saved local offline stock without loss (`restoreOfflineMarketState`).
+  * **Live market switch (quick switch):** if the active data host switches the market profile in `GlobalMarketClient` (`marketName` / `isPrivateMarket`), Lua reports the change to the server right away with `ExeStatusEvent` (`updateActiveDataHostBranding`). The server updates the market header for all players and triggers a new whitelist export (`write/whitelist_*.xml`), so the newly selected market receives all fill types of the running map immediately.
+  * **Players without their own client:** all other players on the server see the same synchronized online market (including the private market name in the header and the map spy prices that the server calculates authoritatively) and trade normally. The dedicated server checks and books every transaction authoritatively and forwards the export job to the active data host with `SellBuyMarketGlobalMarketEvent` (`ACTION_EXPORT_TX`).
 
-### Sequenzdiagramm: Kompletter Datenverkehr
+### Sequence Diagram: Complete Data Flow
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Backend as GlobalMarketServer (HTTPS API)
     participant Client as GlobalMarketClient (Rust / Tauri v2)
-    participant FS as Dateisystem (modSettings/FS25_GlobalMarket)
-    participant DH as MP-Client 1 (Data-Host)
-    participant Srv as FS25 Server (Dedi / Host)
-    participant C2 as MP-Client 2 (Ohne App)
+    participant FS as File system (modSettings/FS25_GlobalMarket)
+    participant DH as MP client 1 (data host)
+    participant Srv as FS25 server (dedi / host)
+    participant C2 as MP client 2 (no app)
 
-    Note over Client,FS: 1. Heartbeat, Branding & Token-Vergabe
-    Client->>FS: Schreibt logos/logo_<hash>.dds & globalMarketOnline.xml (atomar via .staging/)
-    DH->>FS: Liest globalMarketOnline.xml alle 2000 ms (Anti-Zombie Check <= 10s)
+    Note over Client,FS: 1. Heartbeat, branding & token assignment
+    Client->>FS: Writes logos/logo_<hash>.dds & globalMarketOnline.xml (atomic via .staging/)
+    DH->>FS: Reads globalMarketOnline.xml every 2000 ms (anti-zombie check <= 10 s)
     DH->>Srv: ExeStatusEvent(isRunning=true, isConnected=true, marketName, isPrivate)
     Srv->>DH: SyncMarketWhitelistEvent(serverWhitelist, isAssigned=true)
-    Note over DH: HUD-Icon wird GRÜN (isDataHost = true)
-    DH->>FS: Schreibt write/whitelist_<date>_<seq>.xml (action="updateWhitelist")
-    FS->>Client: Liest & löscht whitelist_*.xml
-    Client->>Backend: POST /v1/whitelist (Registriert Map-FillTypes)
+    Note over DH: HUD icon turns GREEN (isDataHost = true)
+    DH->>FS: Writes write/whitelist_<date>_<seq>.xml (action="updateWhitelist")
+    FS->>Client: Reads & deletes whitelist_*.xml
+    Client->>Backend: POST /api/v1/market/whitelist (registers the map's fill types)
 
-    Note over Backend,C2: 2. Eingehender Markt-Sync (ETag / Delta -> XML)
-    Backend->>Client: GET /v1/market (Bestände, Trends, Great-Demand & Status)
-    Client->>FS: Schreibt read/gmDataSync_<ts>_<seq>.xml (atomar via .staging/)
-    DH->>FS: Pollt read/ alle 1000 ms, liest & löscht gmDataSync_*.xml
+    Note over Backend,C2: 2. Incoming market sync (ETag / delta -> XML)
+    Backend->>Client: GET /api/v1/market/state (stock, trends, great demand & status)
+    Client->>FS: Writes read/gmDataSync_<ts>_<seq>.xml (atomic via .staging/)
+    DH->>FS: Polls read/ every 1000 ms, reads & deletes gmDataSync_*.xml
     DH->>Srv: MarketDataSyncEvent(marketData, marketName, isPrivate)
-    Note over Srv: Map-Spy Preisberechnung (normalPrice * trend) & Offline-Snapshot
+    Note over Srv: Map spy price calculation (normalPrice * trend) & offline snapshot
     Srv->>C2: Broadcast MarketDataSyncEvent.newFromServerState()
-    Srv->>DH: Broadcast autoritativer Preise & Hybrid-Status (HUD-Icon pulsiert 2s)
+    Srv->>DH: Broadcast of authoritative prices & hybrid status (HUD icon pulses 2 s)
 
-    Note over Backend,C2: 3. Kauf-/Verkaufstransaktion (inkl. 15s globaler Sperre)
+    Note over Backend,C2: 3. Buy / sell transaction (with 15 s global lock)
     C2->>Srv: SellBuyOfflineMarketEvent / SellBuyMarketGlobalMarketEvent (BUY / SELL)
-    Note over Srv: Prüft 15s-Cooldown, Bestand, Lagerplatz & Hofgeld -> Bucht & setzt 15s-Lock
-    Srv->>C2: Broadcast Bestands-/Preis-Update
+    Note over Srv: Checks 15 s cooldown, stock, storage & farm money -> books & sets 15 s lock
+    Srv->>C2: Broadcast of stock / price update
     Srv->>DH: SellBuyMarketGlobalMarketEvent (ACTION_EXPORT_TX)
-    DH->>FS: Schreibt write/transaction_<date>_<id>.xml (action="transaction")
-    FS->>Client: Liest & löscht transaction_*.xml (mit Retry-Queue pending_tx.json)
-    Client->>Backend: POST /v1/transactions (Idempotente transaction_id + Liter-Delta)
+    DH->>FS: Writes write/transaction_<date>_<id>.xml (action="transaction")
+    FS->>Client: Reads transaction_*.xml, deletes it after the backend accepted it
+    Client->>Backend: POST /api/v1/market/transactions (idempotent transaction_id + liter delta)
 ```
 
 ---
 
-## 3. Verbindliche XML-Schemata (Datei-Formate)
+## 3. Binding XML Schemas (File Formats)
 
-### 3.1 Heartbeat, Versions-Check & 3-Stufen-Branding (`globalMarketOnline.xml` & `logos/*.dds`)
-* **Pfad:** `modSettings/FS25_GlobalMarket/globalMarketOnline.xml`
-* **Schreiber:** `GlobalMarketClient` (`src-tauri/src/bridge/xml.rs`, Intervall: alle **3 bis 5 Sekunden** sowie sofort bei Status- oder Profilwechsel).
-* **Leser:** `GlobalMarketSync.lua` & `GlobalMarketBranding.lua` (Intervall: alle `2000 ms`, Datei wird von Lua **nicht** gelöscht).
-* **XML-Struktur (Standard / Tier 0 – Offizieller Markt):**
+### 3.1 Heartbeat, Version Check & 3-Tier Branding (`globalMarketOnline.xml` & `logos/*.dds`)
+* **Path:** `modSettings/FS25_GlobalMarket/globalMarketOnline.xml`
+* **Writer:** `GlobalMarketClient` (`src-tauri/src/bridge/xml.rs`), every **3.5 seconds** and immediately on a state or profile change.
+* **Reader:** `GlobalMarketSync.lua` and `GlobalMarketBranding.lua`, every `2000 ms`. Lua **never** deletes the file.
+* **XML structure (default / tier 0 – official market):**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <globalMarketOnline timestamp="1729512000" isConnected="true" brandingTier="0" isPrivateMarket="false" hasCustomLogo="false">
@@ -147,7 +150,7 @@ sequenceDiagram
       <minVersion>0.9.10</minVersion>
   </globalMarketOnline>
   ```
-* **XML-Struktur (Beispiel Tier 3 – Eigener Privatmarkt mit Community-Logo & optionaler Update-Empfehlung):**
+* **XML structure (example tier 3 – own private market with community logo and an optional update recommendation):**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <globalMarketOnline timestamp="1729512005" isConnected="true" brandingTier="3" isPrivateMarket="true" marketName="WeekendFarmers" hasCustomLogo="true" logoFile="logos/logo_9f4b2c10e8a1.dds">
@@ -156,104 +159,105 @@ sequenceDiagram
       <latestVersion>1.0.0</latestVersion>
   </globalMarketOnline>
   ```
-* **Kern-Attribute & Knoten (Zweistufiges Versions- & Update-System):**
-  * `globalMarketOnline#timestamp` (`int`, Pflicht): Aktueller UTC Unix-Timestamp in Sekunden (`SystemTime::now().duration_since(UNIX_EPOCH)`).
-    * **Anti-Zombie-Regel (FS25 Sandbox-konform):** Da `os.time()` in der FS25-Lua-Sandbox `nil` ist, prüft Lua bei jedem Status-Poll (`2000 ms`), ob sich `timestamp` gegenüber dem zuletzt gelesenen Wert weiterbewegt. Bleibt `timestamp` länger als `10000 ms` unverändert (`self.exeStaleMs > 10000`), stuft Lua den Client als beendet/abgestürzt ein (`isExeRunningLocal = false`). Existiert beim allerersten Poll bereits eine alte `globalMarketOnline.xml` (z. B. nach einem früheren PC-Absturz), wartet Lua zwingend auf den ersten Timestamp-Fortschritt, bevor der Client als aktiv gilt.
-    * **Sauberer Shutdown & Umschalt-Toleranz (`EXE_SWITCH_GRACE_MS = 4500`):** Beim echten Beenden des `GlobalMarketClient`, beim Ausschalten der Online-Verbindung und beim Wechsel des Profilordners löscht der Client `globalMarketOnline.xml` sofort (`cleanup_bridge_runtime_files` → `remove_heartbeat_xml`), sodass das Spiel ohne 10s-Wartezeit unmittelbar in den Offline-Modus wechselt. Bei einem internen Neustart mit gleichem Profilordner (Live-Markt-, Token- oder API-Key-Wechsel, `STOP_RESTART_PRESERVE_HEARTBEAT`) bleibt die Datei bestehen und wird vom neuen Handshake atomar überschrieben; geleert werden nur `read/` & `.staging/`. Damit ein solcher kurzer Reconnect auf Dedicated Servern keinen sofortigen Data-Host-Verlust an einen Standby-Spieler auslöst, hält `GlobalMarketSync.lua` eine bestehende Verbindung zusätzlich für bis zu `4500 ms` (2 Status-Polls) stabil; nur harte Pflicht-Versionssperren (`version < minVersion`) und echte Spiel-Disconnects (`onClientDisconnected`) greifen sofort ohne Verzögerung.
-  * `globalMarketOnline#isConnected` (`bool`, Pflicht, `"true"` / `"false"`): Gibt an, ob der Client eine aktive Verbindung zum Online-Backend hat. Bei `"false"` wird das HUD-Icon im Spiel **Rot**, Branding-Attribute werden auf Standard zurückgesetzt und der Markt nutzt die lokale Offline-Simulation.
-  * `globalMarketOnline#contractsSupported` (`bool`, Optional, Default `"false"`): Capability-Flag für Stage 2 (`FS25_GlobalMarket v0.9.9.34+`). Nur wenn der laufende `GlobalMarketClient` explizit `contractsSupported="true"` meldet, schaltet der Mod serverübergreifende Online-Verträge & Direktangebote frei (Schutz gegen ältere Clients `<= 0.9.11`, die unbekannte `write/*.xml` kommentarlos löschen).
-  * `globalMarketOnline#vehiclesSupported` (`bool`, Optional, Default `"false"`): Capability-Flag für Stage 3 (serverübergreifender Gebrauchtfahrzeugmarkt, siehe 3.6, `FS25_GlobalMarket #36`). Der Client meldet `"true"` nur, solange er verbunden ist und das Backend `vehicles_supported: true` meldet (ab API `2.9.0`). Nur mit `"true"` bietet der Mod den Umschalter „Online“ im Anbieten-Dialog an und schreibt `write/vehicleAction_*.xml`; ohne Flag bleibt der Fahrzeugmarkt rein lokal.
-  * `globalMarketOnline#marketSwitchSupported` (`bool`, Optional, Default `"false"`): Capability-Flag für den Ingame-Marktwechsel (`FS25_GlobalMarket v0.11.0.22+`, siehe 3.1.2). Nur mit `"true"` und mindestens einem `<profile>` in `<marketProfiles>` zeigt die Mod den Button „Markt wechseln“; ältere Clients ohne Flag bleiben unberührt.
-  * `globalMarketOnline.version` (`string`, Pflicht): Aktuelle Versionsnummer des laufenden `GlobalMarketClient` (rein numerisches SemVer `MAJOR.MINOR.PATCH` wie `0.9.19` in der Beta bzw. `1.0.0` ab Release oder 4-teilig `MAJOR.MINOR.PATCH.BUILD` – fehlende Segmente werden in Rust und Lua beim Vergleich automatisch mit `0` aufgefüllt; der Beta-Status selbst wird im Client separat über `IS_BETA_BUILD` geführt, damit Windows-Installer und Lua-Versionsparser strikt numerisch bleiben).
-  * `globalMarketOnline.minVersion` (`string`, Pflicht – **Stufe 1: Mandatory / Pflicht-Update**): Vom Online-Backend beim Handshake (`/api/v1/meta/status` $\rightarrow$ `min_exe_version`) vorgegebene harte Mindestversion des Clients.
-    * **Zweck (Remote Force-Update & Beta-Abschaltung ohne Mod-Update):** Selbst wenn das Backend einen veralteten Client ablehnt (`version < minVersion`, z. B. alle `0.9.x`-Betas bei Anhebung auf `min_exe_version = "1.0.0"`), schreibt der Client `isConnected="false"` zusammen mit `<minVersion>` in `globalMarketOnline.xml`, pausiert den Online-Handel und zeigt im Client das rote Pflicht-Update-Banner. Ist dieser Wert höher als `self.minExeVersion` im Lua-Mod (Default-Baseline `GlobalMarket.DEFAULT_MIN_EXE_VERSION = "0.9.10"`), übernimmt Lua sofort die höhere Untergrenze, persistiert sie dauerhaft außerhalb der `.zip` in `modSettings/FS25_GlobalMarket/clientVersionState.xml` (nur Client/Host, niemals auf `g_dedicatedServer`), blockiert die Online-Freigabe und blendet im Spiel die Blinkwarnung `ui_gm_warning_exe_outdated` ein. Nimmt das Backend eine Erhöhung später wieder zurück und bestätigt der Client eine aktive Verbindung (`isConnected="true"`), senkt Lua `self.minExeVersion` sowie `clientVersionState.xml` automatisch wieder auf `max(DEFAULT_MIN_EXE_VERSION, minVersion)` ab.
-  * `globalMarketOnline.latestVersion` (`string`, Optional – **Stufe 2: Optional / Empfohlenes „Nice-to-have“-Update**): Wird vom Client genau dann geschrieben, wenn das Backend im Handshake (`/api/v1/meta/status`) zusätzlich `latest_exe_version` (bzw. Alias `recommended_exe_version`) ausliefert.
-    * **Zweck (Unterbrechungsfreie Update-Ankündigung):** Gilt `version >= minVersion`, aber `version < latestVersion`, bleibt `isConnected="true"` vollständig aktiv (kein Handelsabbruch!). Der `GlobalMarketClient` blendet ein dezentes, wegklickbares gelbes Empfehlungs-Banner ein (inkl. automatischem Check auf ein signiertes 1-Klick-Update) und reicht `<latestVersion>` an `globalMarketOnline.xml` durch, sodass der Lua-Mod einmalig pro Spielsitzung (gemerkt pro `latestVersion`) eine nicht-blockierende HUD-Info (`FSBaseMission.INGAME_NOTIFICATION_INFO`, L10N-Key `ui_gm_info_exe_update_optional`) anzeigt.
+* **Core attributes and nodes (two-tier version and update system):**
+  * `globalMarketOnline#timestamp` (`int`, required): current UTC Unix timestamp in seconds (`SystemTime::now().duration_since(UNIX_EPOCH)`).
+    * **Anti-zombie rule (FS25 sandbox compliant):** `os.time()` is `nil` in the FS25 Lua sandbox, so on every status poll (`2000 ms`) Lua checks whether `timestamp` has moved on since the last read. If it stays unchanged for more than `10000 ms` (`self.exeStaleMs > 10000`), Lua treats the client as closed or crashed (`isExeRunningLocal = false`). If an old `globalMarketOnline.xml` already exists at the very first poll (e.g. after an earlier PC crash), Lua waits for the first timestamp change before it treats the client as running.
+    * **Clean shutdown & switch tolerance (`EXE_SWITCH_GRACE_MS = 4500`):** on a real shutdown of `GlobalMarketClient`, when the online connection is switched off, and when the profile folder changes, the client deletes `globalMarketOnline.xml` immediately (`cleanup_bridge_runtime_files` -> `remove_heartbeat_xml`), so the game switches to offline mode without the 10 s wait. On an internal restart with the same profile folder (live market, token or API key switch, `STOP_RESTART_PRESERVE_HEARTBEAT`) the file stays and the new handshake overwrites it atomically; only `read/` and `.staging/` are cleared. So that such a short reconnect does not hand the data host role to a standby player on dedicated servers, `GlobalMarketSync.lua` also keeps an existing connection stable for up to `4500 ms` (2 status polls). Only hard version blocks (`version < minVersion`) and real game disconnects (`onClientDisconnected`) take effect immediately.
+  * `globalMarketOnline#isConnected` (`bool`, required, `"true"` / `"false"`): whether the client has an active backend connection. With `"false"` the in-game HUD icon turns **red**, branding attributes fall back to the defaults, and the market uses the local offline simulation.
+  * `globalMarketOnline#contractsSupported` (`bool`, optional, default `"false"`): capability flag for stage 2 (`FS25_GlobalMarket v0.9.9.34+`). Only if the running client explicitly reports `contractsSupported="true"` does the mod enable cross-server online contracts and direct offers (protection against old clients `<= 0.9.11`, which silently delete unknown `write/*.xml` files).
+  * `globalMarketOnline#vehiclesSupported` (`bool`, optional, default `"false"`): capability flag for stage 3 (cross-server used vehicle market, see 3.6, `FS25_GlobalMarket#36`). The client reports `"true"` only while it is connected and the backend reports `vehicles_supported: true` (API `2.9.0`+). Only with `"true"` does the mod offer the "Online" switch in the listing dialog and write `write/vehicleAction_*.xml`; without the flag the vehicle market stays local.
+  * `globalMarketOnline#animalsSupported` (`bool`, optional, default `"false"`, stage 4, draft): capability flag for the cross-server animal market (see 3.7). Same rule as `vehiclesSupported`: `"true"` only while the client is connected and the backend reports `animals_supported: true`.
+  * `globalMarketOnline#marketSwitchSupported` (`bool`, optional, default `"false"`): capability flag for the in-game market switch (`FS25_GlobalMarket v0.11.0.22+`, see 3.1.2). Only with `"true"` and at least one `<profile>` in `<marketProfiles>` does the mod show the "Switch market" button; older clients without the flag are unaffected.
+  * `globalMarketOnline.version` (`string`, required): version of the running `GlobalMarketClient`. Strictly numeric SemVer `MAJOR.MINOR.PATCH` such as `0.9.19` in the beta or `1.0.0` from the release on, or 4-part `MAJOR.MINOR.PATCH.BUILD`; missing segments are padded with `0` when Rust and Lua compare versions. The beta state is tracked separately in the client through `IS_BETA_BUILD`, so the Windows installers and the Lua version parser stay strictly numeric.
+  * `globalMarketOnline.minVersion` (`string`, required – **tier 1: mandatory update**): hard minimum client version set by the backend in the handshake (`/api/v1/meta/status` -> `min_exe_version`).
+    * **Purpose (remote force update and beta shutdown without a mod update):** even when the backend rejects an outdated client (`version < minVersion`, e.g. all `0.9.x` betas once `min_exe_version = "1.0.0"`), the client writes `isConnected="false"` together with `<minVersion>` into `globalMarketOnline.xml`, pauses online trading and shows the red mandatory update banner. If the value is higher than `self.minExeVersion` in the mod (default baseline `GlobalMarket.DEFAULT_MIN_EXE_VERSION = "0.9.10"`), Lua adopts the higher floor at once, persists it outside the `.zip` in `modSettings/FS25_GlobalMarket/clientVersionState.xml` (client / host only, never on `g_dedicatedServer`), blocks online access and shows the blinking in-game warning `ui_gm_warning_exe_outdated`. If the backend later lowers the floor again and the client confirms an active connection (`isConnected="true"`), Lua lowers `self.minExeVersion` and `clientVersionState.xml` back to `max(DEFAULT_MIN_EXE_VERSION, minVersion)`.
+  * `globalMarketOnline.latestVersion` (`string`, optional – **tier 2: recommended update**): written by the client only when the backend also sends `latest_exe_version` (alias `recommended_exe_version`) in the handshake (`/api/v1/meta/status`).
+    * **Purpose (update announcement without interruption):** if `version >= minVersion` but `version < latestVersion`, `isConnected="true"` stays fully active (trading continues). The client shows a dismissible yellow recommendation banner (including an automatic check for a signed one-click update) and passes `<latestVersion>` on to `globalMarketOnline.xml`. The mod then shows a non-blocking HUD info once per game session and `latestVersion` (`FSBaseMission.INGAME_NOTIFICATION_INFO`, L10N key `ui_gm_info_exe_update_optional`).
 
-* **3-Stufen Online-Markt-Branding (`FS25_GlobalMarket v0.9.9.22+` & `GlobalMarketClient`):**
-  Über hinterlegte Markt-Schlüssel (`X-Market-Token`, lokal geschützt in `tokens.vault`) unterstützt die Bridge vier definierte Darstellungsstufen:
+* **3-tier online market branding (`FS25_GlobalMarket v0.9.9.22+` & `GlobalMarketClient`):**
+  With stored market keys (`X-Market-Token`, kept locally in `tokens.vault`) the bridge supports four display tiers:
 
-  | `brandingTier` | Bedeutung | `isPrivateMarket` | `marketName` | `hasCustomLogo` / `logoFile` |
+  | `brandingTier` | Meaning | `isPrivateMarket` | `marketName` | `hasCustomLogo` / `logoFile` |
   | :---: | :--- | :---: | :--- | :--- |
-  | **`0`** | Offizieller globaler Standard-Markt | `"false"` | *(nicht gesetzt)* | `"false"` |
-  | **`1`** | Offizieller globaler Markt + eigenes Community-Logo | `"false"` | *(nicht gesetzt – globaler Titel bleibt!)* | `"true"`, `logos/logo_<hash12>.dds` |
-  | **`2`** | Eigener isolierter Privatmarkt (ohne Logo) | `"true"` | `"<Marktname>"` (max. `48` UTF-8-Bytes) | `"false"` |
-  | **`3`** | Eigener isolierter Privatmarkt + eigenes Community-Logo | `"true"` | `"<Marktname>"` (max. `48` UTF-8-Bytes) | `"true"`, `logos/logo_<hash12>.dds` |
+  | **`0`** | Official global default market | `"false"` | *(not set)* | `"false"` |
+  | **`1`** | Official global market + own community logo | `"false"` | *(not set – the global title stays)* | `"true"`, `logos/logo_<hash12>.dds` |
+  | **`2`** | Own isolated private market (no logo) | `"true"` | `"<market name>"` (max. `48` UTF-8 bytes) | `"false"` |
+  | **`3`** | Own isolated private market + own community logo | `"true"` | `"<market name>"` (max. `48` UTF-8 bytes) | `"true"`, `logos/logo_<hash12>.dds` |
 
-  * **Offizielles Standard-Logo & Abschalten:** Ist kein eigenes Community-Logo aktiv (Stufe 0 oder 2 bzw. Logo vorübergehend nicht verfügbar), liefert der Client das eingebaute D-S-Agrarservice-Logo als `logos/logo_<hash12>.dds` und meldet es wie ein Logo (`brandingTier` `1` bzw. `3`, `hasCustomLogo="true"`). Spieler können das offizielle Logo in den Client-Einstellungen abschalten (`showOfficialLogo`, Standard an, ab Client `0.9.16`); dann entfallen `hasCustomLogo`/`logoFile` und der Mod blendet das Logo aus. Marktname, Online-Status und eigene Community-Logos bleiben unverändert.
-  * **Sanitizing & MP-Sync (`marketName`):** Steuerzeichen und Mehrfach-Leerzeichen werden entfernt; in Rust wird `marketName` strikt an einer gültigen UTF-8-Codepoint-Grenze auf maximal `48` Bytes gekürzt (`MAX_MARKET_NAME_BYTES = 48`), damit `string.sub(clean, 1, 48)` in Lua niemals Mehrbyte-Umlaute zerschneidet. Der Name des aktiven Data-Host-Marktes wird über den Server an alle MP-Clients synchronisiert.
-  * **Pure-Rust `.dds`-Logo-Pipeline (`src-tauri/src/bridge/dds.rs`):** Da die GIANTS Engine für UI-Overlays zwingend Power-of-Two `.dds`-Texturen mit vorberechneten Mipmaps verlangt, konvertiert der `GlobalMarketClient` vom Backend geladene `.webp`-, `.png`-, `.jpg`- oder `.dds`-Logos (max. `8 MiB`, striktes HTTPS-Origin-Pinning auf den API-Host) komplett in Rust ohne externe Zusatzprogramme:
-    * Ziel-Canvas: `512 x 256` Pixel (`2:1`, transparent `[0, 0, 0, 0]`).
-    * Skalierung & Ausrichtung: Proportionale premultiplied-alpha `Lanczos3`-Skalierung ohne Verzerrung, **unten links** verankert (`x = 0`, `y = 256 - scaled_height`), sodass sowohl breite Banner als auch quadratische Wappen im In-Game-Header (`240x120`) bündig über dem Markttitel sitzen.
-    * Kodierung & Cache: Vollständige 10-stufige Mipmap-Kette (`512x256` bis `1x1`) im `BC3` / `DXT5`-Format (`174.928 Bytes`), deterministisch gecacht unter `logos/logo_<12char_sha256>.dds`. Auf Standby-MP-Clients wird ein lokales Logo nur eingeblendet, wenn ihr Client mit demselben Markt wie der aktive Data-Host verbunden ist.
+  * **Official default logo & switching it off:** if no community logo is active (tier 0 or 2, or the logo is temporarily unavailable), the client delivers the built-in D-S-Agrarservice logo as `logos/logo_<hash12>.dds` and reports it like a logo (`brandingTier` `1` or `3`, `hasCustomLogo="true"`). Players can switch the official logo off in the client settings (`showOfficialLogo`, on by default, client `0.9.16`+); then `hasCustomLogo` / `logoFile` are omitted and the mod hides the logo. Market name, online state and community logos are not affected.
+  * **Sanitizing & MP sync (`marketName`):** control characters and repeated spaces are removed. Rust cuts `marketName` at a valid UTF-8 code point boundary to at most `48` bytes (`MAX_MARKET_NAME_BYTES = 48`), so `string.sub(clean, 1, 48)` in Lua never splits a multi-byte character. The market name of the active data host is synchronized to all MP clients through the server.
+  * **Pure-Rust `.dds` logo pipeline (`src-tauri/src/bridge/dds.rs`):** UI overlays in the GIANTS Engine need power-of-two `.dds` textures with precomputed mipmaps. The client converts `.webp`, `.png`, `.jpg` or `.dds` logos loaded from the backend (max. `8 MiB`, strict HTTPS origin pinning to the API host) entirely in Rust without external tools:
+    * Target canvas: `512 x 256` pixels (`2:1`, transparent `[0, 0, 0, 0]`).
+    * Scaling and alignment: proportional premultiplied-alpha `Lanczos3` scaling without distortion, anchored **bottom left** (`x = 0`, `y = 256 - scaled_height`), so wide banners and square crests both sit flush above the market title in the in-game header (`240x120`).
+    * Encoding and cache: complete 10-level mipmap chain (`512x256` down to `1x1`) in `BC3` / `DXT5` (`174,928 bytes`), cached deterministically as `logos/logo_<12char_sha256>.dds`. On standby MP clients a local logo is shown only if their client is connected to the same market as the active data host.
 
 
-### 3.1.1 Mod-Version, Mod-Hash & geladene Karte (`modInfo.xml`, ab `FS25_GlobalMarket v0.11.0.21`, Karte ab `v0.11.0.43`)
-* **Pfad:** `modSettings/FS25_GlobalMarket/modInfo.xml`
-* **Schreiber:** `GlobalMarketOnline.lua` (`GlobalMarket:writeModInfo()`), einmal bei jedem Kartenstart auf jedem Spieler-PC (Singleplayer, MP-Host und MP-Clients), **nie** auf einem Dedicated Server. Atomares Schreiben ist nicht nötig: Die Datei ändert sich nur beim Kartenstart.
-* **Leser:** `GlobalMarketClient` ab `0.9.18` (Karte, D-S-Agrarservice/GlobalMarketClient#14). Der Client prüft die Datei alle `2 s` und wertet jeden geänderten Inhalt als neuen Kartenstart. Die Datei wird vom Client **nicht** gelöscht.
-* **XML-Struktur:**
+### 3.1.1 Mod Version, Mod Hash & Loaded Map (`modInfo.xml`, `FS25_GlobalMarket v0.11.0.21`+, map from `v0.11.0.43`)
+* **Path:** `modSettings/FS25_GlobalMarket/modInfo.xml`
+* **Writer:** `GlobalMarketOnline.lua` (`GlobalMarket:writeModInfo()`), once on every map start on every player PC (single player, MP host and MP clients), **never** on a dedicated server. Atomic writing is not needed: the file only changes at map start.
+* **Reader:** `GlobalMarketClient` `0.9.18`+ (map, D-S-Agrarservice/GlobalMarketClient#14). The client checks the file every `2 s` and treats any changed content as a new map start. The client **never** deletes the file.
+* **XML structure:**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <gmModInfo modName="FS25_GlobalMarket" modVersion="0.11.0.43" modHash="3f2a9c..." mapId="FS25_ExampleMap.ExampleMap" mapModName="FS25_ExampleMap" mapHash="8b1d07..." updatedAt="2026-11-27 14:05:12" />
   ```
-* **Attribute:**
-  * `gmModInfo#modName` (`string`): Interner Mod-Name (`FS25_GlobalMarket`).
-  * `gmModInfo#modVersion` (`string`): `<version>` aus der `modDesc.xml` der geladenen Mod.
-  * `gmModInfo#modHash` (`string`): Datei-Hash des Mod-ZIPs aus dem ModManager der Engine (dieselbe Quelle wie die Mod-Hash-Prüfung beim MP-Beitritt und der Mod-Abgleich im Gebrauchtfahrzeugmarkt). Ein entpackter Mod-Ordner hat keinen Hash und meldet `dev`.
-  * `gmModInfo#mapId` (`string`, ab `v0.11.0.43`): `missionInfo.mapId` der geladenen Karte.
-  * `gmModInfo#mapModName` (`string`, ab `v0.11.0.43`): Mod-Name einer Mod-Karte, leer bei Basisspiel- und DLC-Karten.
-  * `gmModInfo#mapHash` (`string`, ab `v0.11.0.43`): Datei-Hash der Karten-Mod aus dem ModManager, leer bei Basisspiel- und DLC-Karten, `dev` für einen entpackten Kartenordner.
-  * `gmModInfo#updatedAt` (`string`): Lokale Zeit des Schreibens (`YYYY-MM-DD HH:MM:SS`), nur zur Diagnose.
-* **Verwendung im Client (ab `0.9.18`, D-S-Agrarservice/GlobalMarketClient#14):** Der Client sendet die Karte bei jeder Anfrage als optionale Header `X-Map-Id`, `X-Map-Mod` und `X-Map-Hash` (leere Werte entfallen; nur druckbares ASCII, max. `128` Zeichen, sonst entfällt der Wert). Fehlt die Datei oder `mapId` (Mod vor `v0.11.0.43`), sendet er keinen der drei Header. `modVersion` und `modHash` sendet der Client nicht: Ein selbst gemeldeter Hash ist öffentlich und kopierbar, die Prüfung entfiel zugunsten der Request-Signierung (D-S-Agrarservice/GlobalMarketClient#13).
-* **Savegame-Identität auf allen Anfragen:** Hat eine Board-Anfrage (`/contracts/*`, `/vehicles/*`) mit `serverId` und Secret Erfolg (oder vergibt das Backend dabei ein Secret), merkt sich der Client das Paar und sendet es als `X-Server-Id` + `X-Server-Secret` bei **jeder** Anfrage mit, auch beim Handshake und am Markt. So kann ein Savegame auf nicht mehr unterstützten Inhalten seine offenen Verträge und Angebote noch abrechnen, bevor es gesperrt wird. Das Secret geht nie ohne seine `X-Server-Id`. Der Client vergisst das Paar bei einem neuen Kartenstart (geänderte `modInfo.xml`), bei einem Markt- oder Profilwechsel und wenn der Handshake `SERVER_SECRET_INVALID` meldet.
-* **Nicht unterstützte Inhalte (`403 CONTENT_NOT_SUPPORTED`, Backend ab API `2.12.0`):** Jede Route, auch `GET /api/v1/meta/status`, kann mit `{"detail": {"code": "CONTENT_NOT_SUPPORTED", "label": "..."}}` antworten. Welche Inhalte das betrifft und warum, entscheidet allein das Backend. Der Client bleibt dann offline, versucht es **nicht** erneut, bis eine andere Karte geladen (neue `modInfo.xml`) oder er neu gestartet wird, und schreibt `offlineReason="unsupportedContent"` in den Heartbeat (3.1.3). `label` darf als Name des Inhalts angezeigt werden (bereinigt, max. `64` Zeichen), sonst nichts. Bei Board-Aktionen kommt `CONTENT_NOT_SUPPORTED` außerdem als `REJECTED`-Grund vor (3.5, 3.6).
-* **Dedicated Server:** Der Data-Host ist immer ein Spieler-PC. Sein Hash stammt aus seinem lokalen Mod-ZIP, das dank Mod-Hash-Prüfung beim Beitritt mit dem des Servers identisch ist.
+* **Attributes:**
+  * `gmModInfo#modName` (`string`): internal mod name (`FS25_GlobalMarket`).
+  * `gmModInfo#modVersion` (`string`): `<version>` from the `modDesc.xml` of the loaded mod.
+  * `gmModInfo#modHash` (`string`): file hash of the mod ZIP from the engine's ModManager (the same source as the mod hash check on MP join and the mod check in the used vehicle market). An unpacked mod folder has no hash and reports `dev`.
+  * `gmModInfo#mapId` (`string`, `v0.11.0.43`+): `missionInfo.mapId` of the loaded map.
+  * `gmModInfo#mapModName` (`string`, `v0.11.0.43`+): mod name of a mod map; empty for base game and DLC maps.
+  * `gmModInfo#mapHash` (`string`, `v0.11.0.43`+): file hash of the map mod from the ModManager; empty for base game and DLC maps, `dev` for an unpacked map folder.
+  * `gmModInfo#updatedAt` (`string`): local time of writing (`YYYY-MM-DD HH:MM:SS`), for diagnostics only.
+* **Use in the client (`0.9.18`+, D-S-Agrarservice/GlobalMarketClient#14):** the client sends the map with every request as the optional headers `X-Map-Id`, `X-Map-Mod` and `X-Map-Hash`. Empty values are left out; only printable ASCII up to `128` characters is sent, anything else is dropped. Without the file or without `mapId` (mod before `v0.11.0.43`) the client sends none of the three headers. The client does not send `modVersion` and `modHash`: a self-reported hash is public and can be copied, so that check was dropped in favor of request signing (D-S-Agrarservice/GlobalMarketClient#13).
+* **Savegame identity on every request:** once a board request (`/contracts/*`, `/vehicles/*`) with `serverId` and secret succeeds (or the backend issues a secret with it), the client remembers the pair and sends it as `X-Server-Id` + `X-Server-Secret` with **every** request, including the handshake and the market routes. This lets a savegame on content that is no longer supported still settle its open contracts and listings before it is blocked. The secret is never sent without its `X-Server-Id`. The client forgets the pair on a new map start (changed `modInfo.xml`), on a market or profile switch, and when the handshake reports `SERVER_SECRET_INVALID`.
+* **Unsupported content (`403 CONTENT_NOT_SUPPORTED`, backend API `2.12.0`+):** every route, including `GET /api/v1/meta/status`, can answer with `{"detail": {"code": "CONTENT_NOT_SUPPORTED", "label": "..."}}`. Which content this affects and why is decided by the backend alone. The client then stays offline, does **not** retry until another map is loaded (new `modInfo.xml`) or the client restarts, and writes `offlineReason="unsupportedContent"` into the heartbeat (3.1.3). `label` may be shown as the name of the content (cleaned, max. `64` characters), nothing else. On board actions `CONTENT_NOT_SUPPORTED` also appears as a `REJECTED` reason (3.5, 3.6, 3.7).
+* **Dedicated server:** the data host is always a player PC. Its hash comes from its local mod ZIP, which matches the server's thanks to the mod hash check on join.
 
 > [!IMPORTANT]
-> Ein selbst gemeldeter Hash ist eine Hürde, kein Beweis: Eine veränderte Mod kann den Originalwert schreiben. Der eigentliche Schutz sind die Plausibilitätsgrenzen im Backend.
+> A self-reported hash is a hurdle, not proof: a modified mod can write the original value. The real protection is the plausibility limits in the backend.
 
 
-### 3.1.2 Ingame-Marktwechsel (`marketProfiles` im Heartbeat & `write/marketSwitch_<date>_<seq>.xml`, ab `FS25_GlobalMarket v0.11.0.22`, Client `0.9.16`)
-Der aktive Data-Host kann im Spiel (Sofortmarkt, Button „Markt wechseln“ links neben dem Kategorie-Button) zwischen dem offiziellen Global Market und den im Client gespeicherten Marktprofilen wechseln, ohne zum Client zu wechseln. Die Mod schreibt nur eine Anfrage; der eigentliche Wechsel läuft über denselben Weg wie der Schnell-Umschalter im Client (`select_active_market_token`).
+### 3.1.2 In-Game Market Switch (`marketProfiles` in the heartbeat & `write/marketSwitch_<date>_<seq>.xml`, `FS25_GlobalMarket v0.11.0.22`+, client `0.9.16`+)
+The active data host can switch in game (instant market, "Switch market" button left of the category button) between the official Global Market and the market profiles saved in the client, without going to the client. The mod only writes a request; the switch itself uses the same path as the quick switch in the client (`select_active_market_token`).
 
-* **Heartbeat-Erweiterung (Client -> Lua, `globalMarketOnline.xml`):**
+* **Heartbeat extension (Client -> Lua, `globalMarketOnline.xml`):**
   ```xml
   <globalMarketOnline timestamp="1729512005" isConnected="true" brandingTier="2" isPrivateMarket="true" marketName="WeekendFarmers" marketSwitchSupported="true">
       <version>0.9.19</version>
       <minVersion>0.9.10</minVersion>
       <marketProfiles activeId="a1b2c3d4e5f6">
-          <profile id="a1b2c3d4e5f6" label="Wochenend-Server" marketName="WeekendFarmers" brandingTier="2" />
-          <profile id="0f9e8d7c6b5a" label="Testmarkt" />
+          <profile id="a1b2c3d4e5f6" label="Weekend server" marketName="WeekendFarmers" brandingTier="2" />
+          <profile id="0f9e8d7c6b5a" label="Test market" />
       </marketProfiles>
   </globalMarketOnline>
   ```
-  * `marketProfiles#activeId` (`string`): ID des aktiven Profils; leer oder fehlend = offizieller Global Market.
-  * `profile#id` (`string`, Pflicht): Profil-ID aus `tokens.vault` (Hex, max. `32` Zeichen; heute `12` Zeichen). Profile ohne gültige ID ignoriert die Mod. Die Mod liest höchstens `32` Profile.
-  * `profile#label` (`string`, Optional): Eigener Name des Profils im Client. Sanitizing wie `marketName` (max. `48` UTF-8-Bytes).
-  * `profile#marketName` (`string`, Optional): Erkannter Marktname aus dem letzten Handshake (nur bei Privatmärkten, Tier 2/3).
-  * `profile#brandingTier` (`int`, Optional): Zuletzt bestätigte Branding-Stufe; fehlt, solange das Profil noch keinen Handshake hatte. Fehlen `brandingTier` und `marketName`, zeigt die Mod „(noch nicht verbunden)“ hinter dem Namen.
-  * **Keine Tokens, keine `maskedHint`:** Es gehen nur nicht-sensible Metadaten in die Datei.
-  * Der Client schreibt den Heartbeat sofort neu, wenn Profile hinzukommen, umbenannt oder gelöscht werden.
-* **Anfrage (Lua -> Client, `write/marketSwitch_<date>_<seq>.xml`):**
+  * `marketProfiles#activeId` (`string`): id of the active profile; empty or missing = official Global Market.
+  * `profile#id` (`string`, required): profile id from `tokens.vault` (hex, max. `32` characters; currently `12`). The mod ignores profiles without a valid id and reads at most `32` profiles.
+  * `profile#label` (`string`, optional): the profile's own name in the client. Sanitized like `marketName` (max. `48` UTF-8 bytes).
+  * `profile#marketName` (`string`, optional): market name detected in the last handshake (private markets only, tier 2/3).
+  * `profile#brandingTier` (`int`, optional): last confirmed branding tier; missing while the profile has not had a handshake yet. Without `brandingTier` and `marketName` the mod shows "(not connected yet)" after the name.
+  * **No tokens, no `maskedHint`:** only non-sensitive metadata goes into the file.
+  * The client rewrites the heartbeat immediately when profiles are added, renamed or deleted.
+* **Request (Lua -> Client, `write/marketSwitch_<date>_<seq>.xml`):**
   ```xml
   <gmDataSync action="selectMarket" profileId="0f9e8d7c6b5a" />
   ```
-  * `profileId` (`string`): Ziel-Profil; leer = offizieller Global Market.
-  * Der Client liest & löscht die Datei wie alle `write/`-Dateien, akzeptiert nur IDs aus `tokens.vault` (sonst loggen & ignorieren) und ruft `select_active_market_token` auf (interner Neustart mit erhaltenem Heartbeat, Branding-Update).
-  * Rate-Limit im Client: höchstens eine Anfrage je `30 s`. Anfragen werden nach allen anderen `write/`-Dateien verarbeitet, damit vorher geschriebene Aktionen noch beim bisherigen Markt landen. Nur im Live-Backend; im Mock-Modus exportiert der Client keine Profile.
-* **Verhalten der Mod:**
-  * Button sichtbar nur für den aktiven Data-Host, der ingame Admin ist (Singleplayer/Host immer), bei `marketSwitchSupported="true"` und mindestens einem Profil.
-  * Im Multiplayer Bestätigungsdialog („Der Markt wechselt für alle Spieler … offene Online-Aktionen verfallen“), im Singleplayer direkter Wechsel.
-  * Nach einer Anfrage `30 s` Sperre mit Restzeit auf dem Button. Meldet der Heartbeat innerhalb von `20 s` nicht das angeforderte `activeId`, zeigt die Mod einen Fehler (Dialog bei offenem Menü, sonst HUD).
-  * Danach übernimmt der bestehende Weg (`ExeStatusEvent` -> `updateActiveDataHostBranding`): Header, Whitelist-Export, Vertrags-Status und Preise. Kein neues MP-Event.
-  * Laufende Auktionen sind nicht betroffen: lokale Auktionen liegen im Savegame, Online-Auktionen (Stage 4) sind marktübergreifend.
+  * `profileId` (`string`): target profile; empty = official Global Market.
+  * The client reads and deletes the file like every `write/` file, accepts only ids from `tokens.vault` (otherwise it logs and ignores the request) and calls `select_active_market_token` (internal restart with the heartbeat kept, branding update).
+  * Client rate limit: at most one request per `30 s`. Requests are processed after all other `write/` files, so actions written before still reach the previous market. Live backend only; in mock mode the client exports no profiles.
+* **Mod behavior:**
+  * The button is visible only to the active data host who is an in-game admin (single player / host always), with `marketSwitchSupported="true"` and at least one profile.
+  * In multiplayer a confirmation dialog ("The market changes for all players … open online actions expire"); in single player the switch happens directly.
+  * After a request the button is locked for `30 s` and shows the remaining time. If the heartbeat does not report the requested `activeId` within `20 s`, the mod shows an error (dialog while the menu is open, otherwise HUD).
+  * After that the existing path takes over (`ExeStatusEvent` -> `updateActiveDataHostBranding`): header, whitelist export, contract state and prices. No new MP event.
+  * Running auctions are not affected: local auctions live in the savegame. Online auctions do not exist yet.
 
 
-### 3.1.3 Server-Hinweise & Wartung (`serverNotice` & `offlineReason` im Heartbeat, ab Client `0.9.16`, `FS25_GlobalMarket` TBD)
-Das Backend kann geplante Wartungen, kurze Neustarts und allgemeine Hinweise ankündigen. Der Client zeigt sie selbst an (Banner, OS-Benachrichtigung, Activity Log) und reicht sie an die Mod weiter, damit sie auch Spieler erreichen, die den Client nur im Tray haben. Fällt das Backend aus, meldet der Client zusätzlich den Grund (`offlineReason`), damit die Mod „Wartung“ statt nur „keine Verbindung“ anzeigen kann.
+### 3.1.3 Server Notices & Maintenance (`serverNotice` & `offlineReason` in the heartbeat, client `0.9.16`+, `FS25_GlobalMarket v0.11.0.38`+)
+The backend can announce planned maintenance, short restarts and general notices. The client shows them itself (banner, OS notification, activity log) and passes them on to the mod, so they also reach players who keep the client in the tray. When the backend is down, the client also reports the reason (`offlineReason`), so the mod can show "maintenance" instead of just "no connection".
 
-* **Quelle (Backend -> Client, `GET /api/v1/meta/status`):** Optionales Objekt `notice` (fehlt oder `null` = kein Hinweis). Es gibt höchstens einen aktiven Hinweis; das Backend liefert den wichtigsten.
+* **Source (Backend -> Client, `GET /api/v1/meta/status`):** optional object `notice` (missing or `null` = no notice). There is at most one active notice; the backend sends the most important one.
   ```json
   "notice": {
     "id": "2026-12-01-maintenance",
@@ -263,56 +267,56 @@ Das Backend kann geplante Wartungen, kurze Neustarts und allgemeine Hinweise ank
     "message": { "de": "Datenbank-Umzug", "en": "Database migration" }
   }
   ```
-  * `id` (`string`, Pflicht): Stabile ID (max. `64` Zeichen). Client und Mod merken sich angezeigte Hinweise pro `id`; eine geänderte Ankündigung braucht eine neue `id`.
-  * `type` (`string`, Pflicht): `maintenance` (geplante Downtime mit Zeitfenster), `restart` (kurzer Neustart, wenige Minuten) oder `info` (Hinweis ohne Downtime). Unbekannte Typen behandeln Client und Mod wie `info`.
-  * `starts_at` (`int`, Pflicht bei `maintenance`/`restart`): Beginn als UTC-Unix-Sekunden.
-  * `ends_at` (`int`, Optional): Voraussichtliches Ende als UTC-Unix-Sekunden. Fehlt es bei `restart`, rechnet der Client mit `starts_at + 600`.
-  * `message` (`object`, Optional): Kurzer Zusatztext pro Sprache (`de`, `en`, ...). Der eigentliche Hinweis kommt immer aus übersetzten Keys in Client und Mod; `message` ergänzt nur Details.
-* **Wartungsantwort (Backend -> Client, während der Wartung):** Solange das Backend noch antworten kann, beantwortet es alle Endpunkte mit `HTTP 503`, Header `Retry-After` und
+  * `id` (`string`, required): stable id (max. `64` characters). Client and mod remember shown notices per `id`; a changed announcement needs a new `id`.
+  * `type` (`string`, required): `maintenance` (planned downtime with a time window), `restart` (short restart, a few minutes) or `info` (notice without downtime). Client and mod treat unknown types like `info`.
+  * `starts_at` (`int`, required for `maintenance` / `restart`): start as UTC Unix seconds.
+  * `ends_at` (`int`, optional): expected end as UTC Unix seconds. If it is missing for `restart`, the client assumes `starts_at + 600`.
+  * `message` (`object`, optional): short extra text per language (`de`, `en`, ...). The notice itself always comes from translated keys in client and mod; `message` only adds details.
+* **Maintenance response (Backend -> Client, during maintenance):** as long as the backend can still answer, it answers every endpoint with `HTTP 503`, a `Retry-After` header and
   ```json
   { "detail": { "code": "MAINTENANCE", "notice_id": "2026-12-01-maintenance", "until": 1764624600 } }
   ```
-  `notice_id` und `until` sind optional. Ist die App selbst gestoppt, sollte der Reverse-Proxy dieselbe Antwort statisch ausliefern (statt `502`).
-* **Verhalten des Clients:**
-  * Er merkt sich den letzten Hinweis und die bereits angekündigte `id` dauerhaft (`server_notice.json` neben `settings.json`), damit ein Neustart des Clients während der Wartung ihn nicht verliert und nicht erneut ankündigt. Abgelaufene Hinweise (Ende + `30 min` vorbei; ohne `ends_at` gilt bei `restart` `starts_at + 10 min`, bei `maintenance` `starts_at + 6 h`) verwirft er.
-  * **Banner** wie beim empfohlenen Update, pro `id` wegklickbar; Zeiten in Ortszeit. Während der Wartung ersetzt ein nicht wegklickbares Banner die Ankündigung („Wartung läuft, voraussichtlich bis 23:30“).
-  * **OS-Benachrichtigung** einmal pro `id`, auch im Tray (nur bei `notifications_enabled`). **Activity Log:** Info-Eintrag beim ersten Empfang, Warnung beim Wechsel in den Wartungs-Status.
-  * **Einstufung eines Ausfalls:** `503` mit `MAINTENANCE` oder ein Netzwerkfehler im angekündigten Fenster (`starts_at - 5 min` bis `ends_at + 30 min`) gilt als `maintenance`, ein anderer Netzwerkfehler als `unreachable`. Andere Fehler (z. B. ein abgelehnter Key) setzen kein `offlineReason`. Antwortet ein 503 mit `MAINTENANCE` ohne bekannten Hinweis, legt der Client selbst einen `maintenance`-Hinweis an (Start jetzt, Ende aus `until`). Während `maintenance` prüft der Client weiter im normalen Offline-Takt (`5 s`), loggt aber keine Fehler pro Versuch.
-  * Sprache von `message`: Spielsprache aus der letzten Whitelist-Datei (`lang`), sonst Client-Sprache, sonst `en`.
-* **Heartbeat-Erweiterung (Client -> Lua, `globalMarketOnline.xml`):**
+  `notice_id` and `until` are optional. If the app itself is stopped, the reverse proxy should serve the same response statically (instead of `502`).
+* **Client behavior:**
+  * It stores the last notice and the already announced `id` (`server_notice.json` next to `settings.json`), so a client restart during maintenance neither loses it nor announces it again. It drops expired notices (end + `30 min` passed; without `ends_at`, `restart` counts as `starts_at + 10 min` and `maintenance` as `starts_at + 6 h`).
+  * **Banner** like the recommended update, dismissible per `id`; times in local time. During maintenance a non-dismissible banner replaces the announcement ("Maintenance in progress, expected until 23:30").
+  * **OS notification** once per `id`, also from the tray (only with `notifications_enabled`). **Activity log:** info entry on first receipt, warning when the state switches to maintenance.
+  * **Classifying an outage:** `503` with `MAINTENANCE`, or a network error inside the announced window (`starts_at - 5 min` to `ends_at + 30 min`), counts as `maintenance`; any other network error as `unreachable`. Other errors (e.g. a rejected key) set no `offlineReason`. If a 503 with `MAINTENANCE` arrives without a known notice, the client creates a `maintenance` notice itself (start now, end from `until`). During `maintenance` the client keeps checking at the normal offline interval (`5 s`) but does not log an error per attempt.
+  * Language of `message`: game language from the last whitelist file (`lang`), otherwise the client language, otherwise `en`.
+* **Heartbeat extension (Client -> Lua, `globalMarketOnline.xml`):**
   ```xml
   <globalMarketOnline timestamp="1764620000" isConnected="true" brandingTier="0" isPrivateMarket="false" hasCustomLogo="false">
       <version>0.9.19</version>
       <minVersion>0.9.10</minVersion>
-      <serverNotice id="2026-12-01-maintenance" type="maintenance" startsAt="1764621000" endsAt="1764624600" message="Datenbank-Umzug" />
+      <serverNotice id="2026-12-01-maintenance" type="maintenance" startsAt="1764621000" endsAt="1764624600" message="Database migration" />
   </globalMarketOnline>
   ```
-  Während der Wartung:
+  During maintenance:
   ```xml
   <globalMarketOnline timestamp="1764621300" isConnected="false" offlineReason="maintenance" brandingTier="0" isPrivateMarket="false" hasCustomLogo="false">
       <version>0.9.19</version>
       <minVersion>0.9.10</minVersion>
-      <serverNotice id="2026-12-01-maintenance" type="maintenance" startsAt="1764621000" endsAt="1764624600" message="Datenbank-Umzug" />
+      <serverNotice id="2026-12-01-maintenance" type="maintenance" startsAt="1764621000" endsAt="1764624600" message="Database migration" />
   </globalMarketOnline>
   ```
-  * `globalMarketOnline#offlineReason` (`string`, Optional, nur bei `isConnected="false"`): `maintenance`, `unreachable` oder (ab Client `0.9.18`) `unsupportedContent` (das Backend lehnt die geladene Karte ab, 3.1.1). Fehlt es, gilt der bisherige Offline-Fall. Versionssperren laufen weiter über `minVersion`.
-  * `serverNotice` (Optional, höchstens einer): Wird geschrieben, solange ein nicht abgelaufener Hinweis bekannt ist, unabhängig von `isConnected`. Attribute wie im Backend (`startsAt`/`endsAt` in UTC-Unix-Sekunden). `message` wird wie `marketName` bereinigt, aber mit max. `120` UTF-8-Bytes.
-  * **Zeitrechnung in Lua:** `os.time()` ist in der Sandbox `nil`. Die Mod rechnet Restzeiten relativ zum `timestamp` derselben Datei (`startsAt - timestamp`) und zeigt nur relative Angaben („in 45 Min.“, „ca. 60 Min.“).
-* **Verhalten der Mod:**
-  * HUD-Info (`FSBaseMission.INGAME_NOTIFICATION_INFO`) beim ersten Lesen einer neuen `id`, plus eine Erinnerung, sobald `startsAt - timestamp <= 600`. Übersetzte Keys pro `type` (z. B. `ui_gm_notice_maintenance`, `ui_gm_notice_restart`, `ui_gm_notice_info`), `message` wird angehängt.
-  * Bei `offlineReason="maintenance"` zeigen Marktmenü und HUD-Tooltip „Wartung, voraussichtlich noch ca. X Min.“ statt des allgemeinen Offline-Texts. Die Offline-Simulation läuft wie bisher.
-  * Multiplayer: Jeder Spieler-PC mit eigenem Client liest seine eigene Datei. Optional verteilt der aktive Data-Host den Hinweis per `ExeStatusEvent` an alle Spieler, damit auch Spieler ohne Client ihn sehen.
+  * `globalMarketOnline#offlineReason` (`string`, optional, only with `isConnected="false"`): `maintenance`, `unreachable` or (client `0.9.18`+) `unsupportedContent` (the backend rejects the loaded map, 3.1.1). Missing means the plain offline case. Version blocks still go through `minVersion`.
+  * `serverNotice` (optional, at most one): written as long as an unexpired notice is known, regardless of `isConnected`. Attributes as in the backend (`startsAt` / `endsAt` in UTC Unix seconds). `message` is cleaned like `marketName`, but with max. `120` UTF-8 bytes.
+  * **Time calculation in Lua:** `os.time()` is `nil` in the sandbox. The mod calculates remaining times relative to the `timestamp` of the same file (`startsAt - timestamp`) and shows only relative values ("in 45 min", "about 60 min").
+* **Mod behavior:**
+  * HUD info (`FSBaseMission.INGAME_NOTIFICATION_INFO`) when a new `id` is read for the first time, plus a reminder once `startsAt - timestamp <= 600`. Translated keys per `type` (e.g. `ui_gm_notice_maintenance`, `ui_gm_notice_restart`, `ui_gm_notice_info`); `message` is appended.
+  * With `offlineReason="maintenance"` the market menu and HUD tooltip show "Maintenance, about X min left" instead of the general offline text. The offline simulation keeps running.
+  * Multiplayer: every player PC with its own client reads its own file. The active data host can optionally pass the notice to all players with `ExeStatusEvent`, so players without a client see it too.
 
 ---
 
-### 3.2 Whitelist, Map-Discovery & Backend-Moderations-Workflow (`write/whitelist_<date>_<seq>.xml` & `server_whitelist.xml`)
-* **Pfad 1 (Primärer Trigger für den Client im Ordner `write/`):**
+### 3.2 Whitelist, Map Discovery & Backend Moderation Workflow (`write/whitelist_<date>_<seq>.xml` & `server_whitelist.xml`)
+* **Path 1 (primary trigger for the client in `write/`):**
   `modSettings/FS25_GlobalMarket/write/whitelist_<YYYYMMDD_HHMMSS>_<counter>.xml`
-* **Pfad 2 (Statisches Backup direkt im ModSettings-Ordner, nur auf Server/SP):**
+* **Path 2 (static backup directly in the modSettings folder, server / SP only):**
   `modSettings/FS25_GlobalMarket/server_whitelist.xml`
-* **Hintergrund & Zweck (Dynamische FillType-Erkennung mit Moderations-Schranke):**
-  Anders als in früheren LS-Versionen erkennt `FS25_GlobalMarket` beim Spielstart dynamisch **alle** auf der Map und durch aktive Mods registrierten FillTypes. Damit sinnvolle Mod-Güter (wie `SPELT` / Dinkel, `RYE` / Roggen, `LUPROSIL`, `LAVENDER`) ohne Client- oder Mod-Update ins Online-Backend aufgenommen werden können, ohne dass ungeprüfte Spaß-FillTypes den globalen Markt fluten, übermittelt der aktive Data-Host alle lokal registrierten FillTypes samt Herkunfts- und Kategorie-Metadaten an den Client bzw. das Backend.
-* **XML-Struktur in `write/whitelist_<date>_<seq>.xml` (wird vom Client gelesen & gelöscht):**
+* **Background & purpose (dynamic fill type discovery with a moderation gate):**
+  At game start `FS25_GlobalMarket` discovers **all** fill types registered by the map and by active mods. So that useful mod goods (such as `SPELT`, `RYE`, `LUPROSIL`, `LAVENDER`) can join the online backend without a client or mod update, while unchecked fun fill types do not flood the global market, the active data host sends all locally registered fill types with their origin and category metadata to the client and the backend.
+* **XML structure of `write/whitelist_<date>_<seq>.xml` (read and deleted by the client):**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <gmDataSync action="updateWhitelist" lang="de">
@@ -323,7 +327,7 @@ Das Backend kann geplante Wartungen, kurze Neustarts und allgemeine Hinweise ank
       </whitelist>
   </gmDataSync>
   ```
-* **XML-Struktur in `server_whitelist.xml` (statische Referenzdatei):**
+* **XML structure of `server_whitelist.xml` (static reference file):**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <gmServerWhitelist lang="de">
@@ -331,27 +335,29 @@ Das Backend kann geplante Wartungen, kurze Neustarts und allgemeine Hinweise ank
       <item name="LUPROSIL" title="Luprosil" category="LIQUIDS" type="PALLET" basePrice="1.200000" source="FS25_CCM_Production_Pack" />
   </gmServerWhitelist>
   ```
-* **Attribute im Detail:**
-  * `lang` (`string` am Root-Knoten, z. B. `"de"`, `"en"`, `"fr"`, `"es"`, `"pl"`): Aktuelle Spielsprache des Data-Hosts (`g_languageShort`). Damit kann das Backend lokalisierte Anzeigenamen mehrsprachig zuordnen.
-  * `name` (`string`): Interner GIANTS FillType-Identifier (Großbuchstaben, Primärschlüssel zwischen Spiel, Client und Backend).
-  * `title` (`string`): Lokalisierter Anzeigename in der unter `lang` angegebenen Sprache.
-  * `category` (`string`): Klassifizierte Produktgruppe (`"GRAINS"`, `"ROOT_VEG"`, `"GREENS_SPECIAL"`, `"BALES_SILAGE"`, `"LIQUIDS"`, `"INPUTS_FERT"`, `"PRODUCTS_PALLETS"`).
-  * `type` (`string`): Primäre Gebindeform (`"BULK"` = Schüttgut/Flüssigkeit, `"BALE"` = Ballen, `"PALLET"` = Palette/BigBag).
-  * `basePrice` (`float`): Unmodifizierter Basispreis pro Liter aus der FillType-Definition (`fillTypeDesc.pricePerLiter`).
-  * `source` (`string`): `"BASEGAME"` bei originalen GIANTS-FillTypes oder der exakte Mod-Ordnername (z. B. `"FS25_CCM_Production_Pack"`).
+* **Attributes:**
+  * `lang` (`string` on the root node, e.g. `"de"`, `"en"`, `"fr"`, `"es"`, `"pl"`): current game language of the data host (`g_languageShort`), so the backend can map localized display names per language.
+  * `name` (`string`): internal GIANTS fill type identifier (upper case; primary key between game, client and backend).
+  * `title` (`string`): localized display name in the language given by `lang`.
+  * `category` (`string`): product group (`"GRAINS"`, `"ROOT_VEG"`, `"GREENS_SPECIAL"`, `"BALES_SILAGE"`, `"LIQUIDS"`, `"INPUTS_FERT"`, `"PRODUCTS_PALLETS"`).
+  * `type` (`string`): primary packaging (`"BULK"` = bulk / liquid, `"BALE"` = bale, `"PALLET"` = pallet / big bag).
+  * `basePrice` (`float`): unmodified base price per liter from the fill type definition (`fillTypeDesc.pricePerLiter`).
+  * `source` (`string`): `"BASEGAME"` for original GIANTS fill types, otherwise the exact mod folder name (e.g. `"FS25_CCM_Production_Pack"`).
 
-* **3-Status-Moderationsmodell im Backend:**
-  1. **`APPROVED` (Freigegeben):** FillType ist im Online-Markt aktiv $\rightarrow$ Backend liefert Bestände (`fillLevel`) und `trend` im `marketData`-Sync aus.
-  2. **`PENDING` (bzw. `NEED_REVIEW` – Prüfung ausstehend):** Unbekannter FillType wird im Backend automatisch in die Moderations-Warteschlange aufgenommen.
-  3. **`REJECTED` (Abgelehnt / Gesperrt):** Dauerhaft für den Online-Handel ausgeschlossen; bleibt im Spiel rein lokal handelbar.
+* **3-state moderation model in the backend:**
+  1. **`APPROVED`:** the fill type is active in the online market -> the backend sends stock (`fillLevel`) and `trend` in the `marketData` sync.
+  2. **`PENDING`** (also accepted as `NEED_REVIEW`): an unknown fill type enters the backend moderation queue automatically.
+  3. **`REJECTED`:** permanently excluded from online trading; it stays tradable locally in game.
+
+* **Counts per market:** each market only knows the fill types that a savegame on that market has registered through its whitelist. The client's "approved" count therefore covers the active market only and can be lower than the backend's global count of approved fill types.
 
 ---
 
-### 3.3 Eingehender Market-Data-Sync & Hybrid-Modus (`read/gmDataSync_<ts>[_<seq>].xml`)
-* **Pfad:** `modSettings/FS25_GlobalMarket/read/gmDataSync_<timestamp>_<seq>.xml`
-* **Schreiber:** `GlobalMarketClient` (bei jedem geänderten Marktstand vom Backend – `ETag` / `304 Not Modified`-optimiert – sowie unmittelbar nach einem Marktwechsel oder einer bestätigten Transaktion).
-* **Leser:** `GlobalMarketSync.lua` (wird alle `1000 ms` vom Data-Host sortiert eingelesen und sofort gelöscht).
-* **XML-Struktur:**
+### 3.3 Incoming Market Data Sync & Hybrid Mode (`read/gmDataSync_<ts>[_<seq>].xml`)
+* **Path:** `modSettings/FS25_GlobalMarket/read/gmDataSync_<timestamp>_<seq>.xml`
+* **Writer:** `GlobalMarketClient`, on every changed market state from the backend (`ETag` / `304 Not Modified` aware), and right after a market switch or a confirmed transaction.
+* **Reader:** `GlobalMarketSync.lua`; the data host reads the files in order every `1000 ms` and deletes them right away.
+* **XML structure:**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <gmDataSync action="marketData">
@@ -363,81 +369,82 @@ Das Backend kann geplante Wartungen, kurze Neustarts und allgemeine Hinweise ank
       </fillTypes>
   </gmDataSync>
   ```
-* **Attribute pro `<fillType>`:**
-  * `fillType` (`string`, Pflicht): Interner GIANTS FillType-Name (z. B. `"WHEAT"`). Unbekannte FillTypes, die auf der aktuellen Map nicht existieren, werden von Lua ignoriert.
-  * `status` (`string`, Optional, Default `"APPROVED"`): Moderationsstatus im Backend (`"APPROVED"`, `"PENDING"` / `"NEED_REVIEW"`, `"REJECTED"`). Jeder lokale Map-FillType, der im `marketData`-Paket fehlt, wird von Lua automatisch als `"PENDING"` behandelt.
-  * `fillLevel` (`int`, Pflicht bei `APPROVED`): Aktueller globaler Marktbestand in **Litern** (`0..=2_147_483_647`). Begrenzt im Spiel die maximal kaufbare Menge.
-  * `trend` (`float`, Pflicht/Empfohlen bei `APPROVED`): Vom Backend berechneter Preis-Multiplikator relativ zum lokalen Karten-Normalpreis (`1.00 = 100%`):
-    * `0.70` = Markt gesättigt / voll (`-30%`)
-    * `< 0.95` = **Roter Pfeil nach unten** (mehr als `-5%` unter Normalpreis)
-    * `0.95 .. 1.05` = Neutraler Preisbereich (kein Pfeil)
-    * `> 1.05` = **Grüner Pfeil nach oben** (mehr als `+5%` über Normalpreis)
-    * `1.30+` = Markt knapp / leer (`+30%` oder mehr bei Großer Nachfrage)
-  * `greatDemand` (`bool`, Optional, Default `"false"`): Im Online-Modus ist das Backend **alleinig autoritativ** für Große Nachfragen. Bei `"true"` markiert Lua das Gut als Große Nachfrage (blauer Pfeil + einmalige HUD-Benachrichtigung an alle Spieler); zusätzlich kann der `GlobalMarketClient` eine Desktop-Benachrichtigung auslösen.
-  * `greatDemandBonus` (`float`, Optional, z. B. `"0.25"` für `+25%`): Zusatz-Bonus während aktiver Online-Großer-Nachfrage.
-  * `greatDemandRemaining` (`int`, Optional, z. B. `"200000"`): Verbleibendes globales Nachfrage-Volumen in Litern.
+* **Attributes per `<fillType>`:**
+  * `fillType` (`string`, required): internal GIANTS fill type name (e.g. `"WHEAT"`). Lua ignores fill types that do not exist on the current map.
+  * `status` (`string`, optional, default `"APPROVED"`): moderation state in the backend (`"APPROVED"`, `"PENDING"` / `"NEED_REVIEW"`, `"REJECTED"`). Lua treats every local map fill type that is missing from the `marketData` packet as `"PENDING"`.
+  * `fillLevel` (`int`, required for `APPROVED`): current global market stock in **liters** (`0..=2_147_483_647`). Limits the amount that can be bought in game.
+  * `trend` (`float`, required / recommended for `APPROVED`): price multiplier calculated by the backend, relative to the local map's normal price (`1.00 = 100%`):
+    * `0.70` = market saturated / full (`-30%`)
+    * `< 0.95` = **red arrow down** (more than `-5%` below the normal price)
+    * `0.95 .. 1.05` = neutral range (no arrow)
+    * `> 1.05` = **green arrow up** (more than `+5%` above the normal price)
+    * `1.30+` = market scarce / empty (`+30%` or more during a great demand)
+  * `greatDemand` (`bool`, optional, default `"false"`): in online mode the backend is the **only authority** for great demands. With `"true"` Lua marks the good as a great demand (blue arrow + a one-time HUD notification to all players); the client can also raise a desktop notification.
+    * The backend starts them on its own: a roll every `23–67 min` with a `12 %` chance, at most `2` at a time, only for `APPROVED` fill types whose stock is at most `85 %` of capacity. A great demand lasts `2 h` or ends earlier once its volume is sold. Rolls only happen while requests come in, so quiet hours produce none.
+  * `greatDemandBonus` (`float`, optional, e.g. `"0.25"` for `+25%`): extra bonus during an active online great demand.
+  * `greatDemandRemaining` (`int`, optional, e.g. `"200000"`): remaining global demand volume in liters.
 
 > [!TIP]
-> **In-Game Hybrid-Modus für `PENDING` & `REJECTED` FillTypes:**
-> FillTypes einer Mod-Map mit Status `"PENDING"` oder `"REJECTED"` bleiben im Spiel über die lokale Offline-Simulation handelbar, lösen **keinen** 15s-Online-Cooldown aus und **erzeugen niemals eine `transaction_*.xml` an den Client**. Sobald ein `"PENDING"`-Gut im Backend auf `"APPROVED"` geschaltet wird, wechselt es beim nächsten Sync nahtlos in den Online-Handel (während der vorherige Offline-Bestand im Hintergrund für spätere Offline-Phasen gesichert bleibt).
+> **In-game hybrid mode for `PENDING` & `REJECTED` fill types:**
+> Fill types of a mod map with status `"PENDING"` or `"REJECTED"` stay tradable in game through the local offline simulation. They trigger **no** 15 s online cooldown and **never** produce a `transaction_*.xml` for the client. As soon as a `"PENDING"` good is switched to `"APPROVED"` in the backend, it moves to online trading with the next sync (the previous offline stock is kept in the background for later offline phases).
 
 > [!NOTE]
-> **Anti-Arbitrage & Map-Spy Architektur:**
-> Weder Backend noch Client senden jemals fixe Euro-Preise! Der FS25-Server ermittelt über den **Map Spy** (`getMapBasePricePerLiter`) den echten lokalen Durchschnittspreis der geladenen Karte unter Berücksichtigung von Schwierigkeitsgrad und Saison (`normalPrice`) und multipliziert diesen mit dem `trend`-Faktor (`price = normalPrice * trend`). Im Multiplayer überträgt `MarketDataSyncEvent.newFromServerState` diese autoritativen Serverpreise direkt an alle verbundenen Clients.
+> **Anti-arbitrage & map spy architecture:**
+> Neither backend nor client ever send fixed euro prices. Through the **map spy** (`getMapBasePricePerLiter`) the FS25 server determines the real local average price of the loaded map, including difficulty and season (`normalPrice`), and multiplies it by the `trend` factor (`price = normalPrice * trend`). In multiplayer `MarketDataSyncEvent.newFromServerState` sends these authoritative server prices to all connected clients.
 
 ---
 
-### 3.4 Ausgehender Transaktions-Export, Idempotenz & 15s-Sperre (`write/transaction_<date>_<counter>.xml`)
-* **Pfad:** `modSettings/FS25_GlobalMarket/write/transaction_<YYYYMMDD_HHMMSS>_<counter>.xml` (z. B. `transaction_20261114_031500_1.xml`)
-* **Schreiber:** `GlobalMarketSync.lua` (`GlobalMarket:exportTransaction`), ausgelöst nach jeder vom FS25-Server autoritativ geprüften und gebuchten Online-Transaktion eines `APPROVED`-Gutes.
-* **Globale 15-Sekunden-Transaktionssperre (`transactionCooldown = 15000 ms` via `g_time`):**
-  Nach jeder Online-Transaktion sperrt der FS25-Server für **15 Sekunden** serverweit weitere Online-Käufe/-Verkäufe (`APPROVED`), damit Client und Backend das Mengen-Delta verarbeiten und den aktualisierten Marktbestand zurückspiegeln können.
-* **Leser & Idempotenz (`GlobalMarketClient`):**
-  Der Rust-Client liest die Datei, bildet aus seiner stabilen `client_id` und dem Dateistamm eine weltweit eindeutige `transaction_id` (`<clientId16>_<stem>`), überträgt das Delta an `POST /v1/transactions` und löscht die XML-Datei. Schlägt der Netzwerk-Request temporär fehl, landet der Auftrag verlustfrei in einer lokalen Retry-Queue (`pending_tx.json` mit exponentiellem Backoff), ohne durch die idempotente `transaction_id` jemals doppelt verbucht zu werden.
-* **XML-Struktur:**
+### 3.4 Outgoing Transaction Export, Idempotency & 15 s Lock (`write/transaction_<date>_<counter>.xml`)
+* **Path:** `modSettings/FS25_GlobalMarket/write/transaction_<YYYYMMDD_HHMMSS>_<counter>.xml` (e.g. `transaction_20261114_031500_1.xml`)
+* **Writer:** `GlobalMarketSync.lua` (`GlobalMarket:exportTransaction`), after every online transaction of an `APPROVED` good that the FS25 server has checked and booked authoritatively.
+* **Global 15-second transaction lock (`transactionCooldown = 15000 ms` via `g_time`):**
+  After every online transaction the FS25 server blocks further online purchases and sales (`APPROVED`) server-wide for **15 seconds**, so client and backend can process the liter delta and mirror the updated market stock back.
+* **Reader & idempotency (`GlobalMarketClient`):**
+  The client reads the file and builds a globally unique `transaction_id` from its stable `client_id` and the file stem (`<clientId16>_<stem>`, `qualify_transaction_id`). It sends the delta to `POST /api/v1/market/transactions` and deletes the XML file once the backend has accepted it. If the request fails (backend unreachable, maintenance), the file stays in `write/` and is sent again on the next attempt; the idempotent `transaction_id` guarantees that it is never booked twice.
+* **XML structure:**
   ```xml
   <?xml version="1.0" encoding="utf-8" standalone="no"?>
   <gmDataSync action="transaction">
       <entry fillType="WHEAT" amount="50000" type="BUY" />
   </gmDataSync>
   ```
-* **Attribute von `<entry>`:**
-  * `fillType` (`string`, Pflicht): Interner GIANTS FillType-Name (z. B. `"WHEAT"`).
-  * `amount` (`int`, Pflicht): Gehandelte Menge in **ganzen Litern** (`> 0`). Stückgüter (Paletten, BigBags, Ballen) werden von Lua vor dem Export exakt in ihr Liter-Volumen umgerechnet.
-  * `type` (`string`, Pflicht):
-    * `"BUY"` = Spieler kauft Ware vom Markt $\rightarrow$ **Backend verringert den Bestand um `amount` Liter.**
-    * `"SELL"` = Spieler verkauft Ware an den Markt $\rightarrow$ **Backend erhöht den Bestand um `amount` Liter.**
+* **Attributes of `<entry>`:**
+  * `fillType` (`string`, required): internal GIANTS fill type name (e.g. `"WHEAT"`).
+  * `amount` (`int`, required): traded amount in **whole liters** (`> 0`). Lua converts piece goods (pallets, big bags, bales) to their exact liter volume before export.
+  * `type` (`string`, required):
+    * `"BUY"` = the player buys from the market -> **the backend lowers the stock by `amount` liters.**
+    * `"SELL"` = the player sells to the market -> **the backend raises the stock by `amount` liters.**
 
 ---
 
-### 3.5 Serverübergreifende Lieferverträge & Direktangebote (Stage 2: `contractAction` & `contractData`)
+### 3.5 Cross-Server Delivery Contracts & Direct Offers (Stage 2: `contractAction` & `contractData`)
 
-Ab `FS25_GlobalMarket v0.9.9.34` unterstützt der Lua-Mod den serverübergreifenden Austausch von Spieler-Lieferverträgen (`#25`) und `±10 %`-Direktangeboten über zwei komplementäre XML-Pakete (freigeschaltet via `globalMarketOnline#contractsSupported="true"`):
+From `FS25_GlobalMarket v0.9.9.34` the mod supports cross-server exchange of player delivery contracts (`#25`) and `±10 %` direct offers through two complementary XML packets (enabled by `globalMarketOnline#contractsSupported="true"`):
 
-* **Anti-Arbitrage & Echtzeit-Fristen:** Es werden **niemals** Euro-Beträge übertragen. Verträge verwenden `baseTrendFactor` (`float`, relativ zum lokalen Map-Spy-Normalpreis) + `bonusPct`; Direktangebote verwenden `priceDeltaPct` (`-10..+10`, relativ zum aktuellen Spotpreis der Zielkarte). Fristen werden als `durationHours` (ausgehend) bzw. `remainingSeconds` (eingehend) in Echtzeit geführt.
-* **Persistente Server-ID (`serverInstanceId`):** Jedes Savegame erzeugt eine persistente 16-stellige Hex-ID in `globalMarket.xml`. Bei einem Data-Host-Failover bleibt die Zuordnung `(serverId, farmId)` dadurch stabil.
-* **Server-Secret je Savegame (`serverSecret`, Client ab `v0.9.16`, Backend ab API `2.8.0`, `D-S-Agrarservice/GlobalMarketServer#25`, Client `D-S-Agrarservice/GlobalMarketClient#9`, Mod `D-S-Agrarservice/FS25_GlobalMarket#42`):** Die `serverId` ist nicht geheim und damit kein Nachweis. Das Backend registriert eine unbekannte `serverId` mit ihrer ersten Aktion und vergibt dabei **einmalig** ein Secret (opakes Token, max. `256` Zeichen aus `A-Z a-z 0-9 - _ . ~ + / =`). Danach verlangt es bei jeder Anfrage zu dieser `serverId` den Header `X-Server-Secret`, sonst `403 SERVER_SECRET_INVALID`.
-  * **Lua -> Client:** Jedes `<request>` trägt `serverSecret="..."` (leer oder fehlend, solange keines bekannt ist). Lua speichert das Secret im Savegame neben der `serverInstanceId`.
-  * **Client -> Lua:** Solange der Mod ein vergebenes Secret noch nicht selbst mitgesendet hat, enthält **jede** `gmContractSync_*.xml` `<serverIdentity serverId="..." serverSecret="..." />` direkt unter der Wurzel. Lua übernimmt es nur bei eigener `serverId` und überschreibt einen älteren Wert. Geht der Wert im Mod verloren (z. B. Spiel ohne Speichern beendet), liefert derselbe Client ihn erneut.
-  * **Client-Regeln:** Vergebene Secrets liegen je Backend und `serverId` im `tokens.vault`, nie in Logs, Diagnose oder `settings.json`. Ein noch nicht zugestelltes Secret hat Vorrang vor dem Wert aus dem XML (Aktionen aus der Zeit davor tragen keines oder ein altes), sonst gilt der Wert aus dem XML. Wird einer der beiden abgelehnt, versucht der Client einmal den anderen.
-  * **Abfrage ohne Secret:** Ist kein gültiges Secret bekannt, fragt der Client das Board ohne `server_id` ab und nutzt es **nur für seine eigene Anzeige**. Es wird nie in die Bridge geschrieben: Ohne eigene `serverId`s und aktive Verträge würde der Merge im Mod eigene Verträge samt Treuhand verwerfen. Der Mod erhält das Board mit der Antwort auf seine nächste Aktion und muss deshalb `REQUEST_SYNC` senden, sobald er Data-Host wird **und** sobald `contractsSupported` auf `true` wechselt.
-  * **Abgelehnt (`403`):** Der Client verwirft die Aktion und schreibt ein `<result ... status="REJECTED" reason="SERVER_SECRET_INVALID" />`, hier auch für `REQUEST_SYNC` und `ACK_SETTLEMENT`. Liegt noch kein bestätigter Stand vor, enthält die Datei nur `<actionResults>`. **Fehlen `<contracts>` und `<directOffers>`, lässt Lua sein Board unverändert.** Der Support kann ein Savegame auf dem Server zurücksetzen, die nächste Aktion registriert es neu.
-  * **Fremde IDs:** Das Backend sendet `issuerServerId`, `contractorServerId` und `sellerServerId` nur für das eigene Savegame, sonst `""`.
+* **Anti-arbitrage & real-time deadlines:** euro amounts are **never** transferred. Contracts use `baseTrendFactor` (`float`, relative to the local map spy normal price) + `bonusPct`; direct offers use `priceDeltaPct` (`-10..+10`, relative to the current spot price of the target map). Deadlines are kept in real time as `durationHours` (outgoing) and `remainingSeconds` (incoming).
+* **Persistent server id (`serverInstanceId`):** every savegame creates a persistent 16-digit hex id in `globalMarket.xml`, so the mapping `(serverId, farmId)` stays stable across a data host failover.
+* **Server secret per savegame (`serverSecret`, client `v0.9.16`+, backend API `2.8.0`+, `D-S-Agrarservice/GlobalMarketServer#25`, client `D-S-Agrarservice/GlobalMarketClient#9`, mod `D-S-Agrarservice/FS25_GlobalMarket#42`):** the `serverId` is not secret and therefore no proof. The backend registers an unknown `serverId` with its first action and issues a secret **once** (opaque token, max. `256` characters from `A-Z a-z 0-9 - _ . ~ + / =`). After that it requires the `X-Server-Secret` header on every request for this `serverId`, otherwise `403 SERVER_SECRET_INVALID`.
+  * **Lua -> Client:** every `<request>` carries `serverSecret="..."` (empty or missing while none is known). Lua stores the secret in the savegame next to the `serverInstanceId`.
+  * **Client -> Lua:** as long as the mod has not sent an issued secret itself, **every** `gmContractSync_*.xml` contains `<serverIdentity serverId="..." serverSecret="..." />` directly under the root. Lua accepts it only for its own `serverId` and overwrites an older value. If the mod loses the value (e.g. the game was closed without saving), the same client delivers it again.
+  * **Client rules:** issued secrets are stored per backend and `serverId` in `tokens.vault`, never in logs, diagnostics or `settings.json`. A secret that has not been delivered yet takes precedence over the value from the XML (actions from before carry none or an old one); otherwise the XML value applies. If one of the two is rejected, the client tries the other once.
+  * **Query without secret:** without a valid secret the client queries the board without `server_id` and uses it **only for its own display**. It is never written to the bridge: without own `serverId`s and active contracts, the merge in the mod would drop its own contracts including escrow. The mod receives the board with the answer to its next action and must therefore send `REQUEST_SYNC` as soon as it becomes data host **and** as soon as `contractsSupported` switches to `true`.
+  * **Rejected (`403`):** the client discards the action and writes `<result ... status="REJECTED" reason="SERVER_SECRET_INVALID" />`, here also for `REQUEST_SYNC` and `ACK_SETTLEMENT`. Without a confirmed state the file contains only `<actionResults>`. **If `<contracts>` and `<directOffers>` are missing, Lua leaves its board unchanged.** Support can reset a savegame on the server; the next action registers it again.
+  * **Foreign ids:** the backend sends `issuerServerId`, `contractorServerId` and `sellerServerId` only for the own savegame, otherwise `""`.
 
-1. **Ausgehende Aktionen (`write/contractAction_<date>_<seq>.xml`, `action="contractAction"`):**
+1. **Outgoing actions (`write/contractAction_<date>_<seq>.xml`, `action="contractAction"`):**
    ```xml
    <?xml version="1.0" encoding="utf-8" standalone="no"?>
    <gmDataSync action="contractAction">
        <request subAction="CREATE_CONTRACT" actionId="a3f901c48b2e7d10_12000_1" serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" farmId="1" farmName="Hof Meier [Dedi EU]" fillType="WHEAT" liters="50000" baseTrendFactor="1.00" bonusPct="12" durationHours="48" />
    </gmDataSync>
    ```
-   Unterstützte `subAction`-Werte: `CREATE_CONTRACT`, `CANCEL_CONTRACT`, `ACCEPT_CONTRACT`, `DELIVER_CONTRACT`, `CREATE_OFFER`, `BUY_OFFER`, `CANCEL_OFFER`, `ACK_SETTLEMENT` (mit `settlementIds="s1,s2"`), `REQUEST_SYNC`.
+   Supported `subAction` values: `CREATE_CONTRACT`, `CANCEL_CONTRACT`, `ACCEPT_CONTRACT`, `DELIVER_CONTRACT`, `CREATE_OFFER`, `BUY_OFFER`, `CANCEL_OFFER`, `ACK_SETTLEMENT` (with `settlementIds="s1,s2"`), `REQUEST_SYNC`.
 
-2. **Eingehender Sync (`read/gmContractSync_<ts>_<seq>.xml`, `action="contractData"`):**
+2. **Incoming sync (`read/gmContractSync_<ts>_<seq>.xml`, `action="contractData"`):**
    ```xml
    <?xml version="1.0" encoding="utf-8" standalone="no"?>
    <gmDataSync action="contractData">
-       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- nur bis der Mod es selbst sendet -->
+       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- only until the mod sends it itself -->
        <contracts>
            <contract remoteId="c_101" origin="ONLINE" isNpc="false" issuerServerId="" issuerFarmId="1" issuerName="Nordhof" contractorServerId="" contractorFarmId="0" fillType="WHEAT" totalLiters="50000" deliveredLiters="0" baseTrendFactor="1.00" bonusPct="12" remainingSeconds="172800" status="OPEN" />
        </contracts>
@@ -452,49 +459,49 @@ Ab `FS25_GlobalMarket v0.9.9.34` unterstützt der Lua-Mod den serverübergreifen
        </settlements>
    </gmDataSync>
    ```
-   Unterstützte `settlement#type`-Werte: `CONTRACT_DELIVERY`, `CONTRACT_COMPLETED_ISSUER`, `CONTRACT_EXPIRED_OPEN`, `CONTRACT_DEFAULT_REFUND`, `CONTRACT_PENALTY_DEBIT` (`15 %` Strafe), `OFFER_SOLD`, `OFFER_RETURNED`. Lua verarbeitet jedes `settlementId` idempotent und quittiert es via `ACK_SETTLEMENT`, aber erst nachdem der Spielstand gespeichert wurde (wie in 3.6). Unquittierte Abrechnungen über ein Autosave-Intervall sind deshalb normal; der Client liefert sie bis dahin regelmäßig erneut aus, Wiederholungen bucht Lua nur einmal.
+   Supported `settlement#type` values: `CONTRACT_DELIVERY`, `CONTRACT_COMPLETED_ISSUER`, `CONTRACT_EXPIRED_OPEN`, `CONTRACT_DEFAULT_REFUND`, `CONTRACT_PENALTY_DEBIT` (`15 %` penalty), `OFFER_SOLD`, `OFFER_RETURNED`. Lua processes every `settlementId` idempotently and acknowledges it with `ACK_SETTLEMENT`, but only after the savegame has been saved (as in 3.6). Unacknowledged settlements over one autosave interval are therefore normal; until then the client delivers them again regularly, and Lua books repeats only once.
 
-   **Ablehnungsgründe (`result#reason`):** `INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `FILLTYPE_NOT_GLOBAL_APPROVED`, `LIMIT_REACHED` (20 offene Einträge je Hof), `NOT_FOUND`, `NOT_OWNER`, `OWN_LISTING`, `ALREADY_ACCEPTED`, `NOT_ACTIVE`, `ALREADY_DELIVERED`, `EXPIRED`, `OFFER_SOLD_OUT`, `INSUFFICIENT_LITERS`, `NOT_OPEN`, `RATE_LIMITED` (zu viele Aktionen pro Minute), `CONTENT_NOT_SUPPORTED` (Karte nicht unterstützt, 3.1.1); vom Client: `SERVER_SECRET_INVALID`, `CONTRACTS_NOT_SUPPORTED`. `baseTrendFactor` ist auf `0.5..2.0` begrenzt.
+   **Rejection reasons (`result#reason`):** `INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `FILLTYPE_NOT_GLOBAL_APPROVED`, `LIMIT_REACHED` (20 open entries per farm), `NOT_FOUND`, `NOT_OWNER`, `OWN_LISTING`, `ALREADY_ACCEPTED`, `NOT_ACTIVE`, `ALREADY_DELIVERED`, `EXPIRED`, `OFFER_SOLD_OUT`, `INSUFFICIENT_LITERS`, `NOT_OPEN`, `RATE_LIMITED` (too many actions per minute), `CONTENT_NOT_SUPPORTED` (map not supported, 3.1.1); from the client: `SERVER_SECRET_INVALID`, `CONTRACTS_NOT_SUPPORTED`. `baseTrendFactor` is limited to `0.5..2.0`.
 
-### 3.6 Serverübergreifender Gebrauchtfahrzeugmarkt (Stage 3: `vehicleAction` & `vehicleData`)
+### 3.6 Cross-Server Used Vehicle Market (Stage 3: `vehicleAction` & `vehicleData`)
 
-> **Status:** Umgesetzt. Mod: `FS25_GlobalMarket v0.11.0.25`–`v0.11.0.37` (`D-S-Agrarservice/FS25_GlobalMarket#36`, `#43`; testbar ohne Client per Debug-Konsolenbefehl `gmTestOnlineVehicles`). Backend: API `2.9.0` (`D-S-Agrarservice/GlobalMarketServer#26`, `#35`, `/api/v1/vehicles/*`). Client: ab `0.9.17` (`D-S-Agrarservice/GlobalMarketClient#4`, `#11`). Der lokale Gebrauchtfahrzeugmarkt (Stufe 1) ist im Mod ab `FS25_GlobalMarket v0.10.0.5` fertig (Mod-Issue `D-S-Agrarservice/FS25_GlobalMarket#16`). Freischaltung über `globalMarketOnline#vehiclesSupported="true"` (gleiches Capability-Prinzip wie `contractsSupported`): Der Client setzt das Flag nur, solange er verbunden ist und das Backend in `/api/v1/meta/status` `vehicles_supported: true` meldet (Default `false`).
+> **Status:** implemented. Mod: `FS25_GlobalMarket v0.11.0.25`–`v0.11.0.37` (`D-S-Agrarservice/FS25_GlobalMarket#36`, `#43`; testable without the client through the debug console command `gmTestOnlineVehicles`). Backend: API `2.9.0` (`D-S-Agrarservice/GlobalMarketServer#26`, `#35`, `/api/v1/vehicles/*`). Client: `0.9.17`+ (`D-S-Agrarservice/GlobalMarketClient#4`, `#11`). The local used vehicle market (stage 1) is finished in the mod from `FS25_GlobalMarket v0.10.0.5` (mod issue `D-S-Agrarservice/FS25_GlobalMarket#16`). Enabled through `globalMarketOnline#vehiclesSupported="true"` (same capability principle as `contractsSupported`): the client sets the flag only while it is connected and the backend reports `vehicles_supported: true` in `/api/v1/meta/status` (default `false`).
 
-* **Relative Preise:** `priceFactor` (`float`, `0.70..1.30`) bezogen auf den **lokalen Händlerwert** des Fahrzeugs (Basegame-Formel `Vehicle.calculateSellPrice` aus Neupreis, Alter, Stunden, Schaden, Verschleiß). Es werden **niemals** Euro-Beträge übertragen; jeder Server rechnet selbst. Weichen die Händlerwerte zweier Server ab (z. B. Map oder Mod mit eigenen Shop-Preisen), zahlen Verkäufer und Käufer unterschiedliche Euro-Beträge; das ist gewollt.
-* **Fahrzeug-Abbild (`<vehicle>`):** `xmlFilename` in Netzwerkform (`data/...`, `$pdlcdir$...`, `$moddir$FS25_Name/...`), bei Mods `modName` + `modFileHash` (Datei-Hash aus `g_modManager`; ein umgebauter Mod mit gleichem Namen hat einen anderen Hash). Konfigurationen per `saveId` inkl. eigener Lackfarbe (`color="r g b"`, `materialTemplate`). Zustand: `ageMonths`, `operatingHours`, `damage` (`0..1`), `wear` (`0..1`). **Nicht** übertragen: Kennzeichen, Ladung, angehängte Geräte, Mod-Sonderzustand außerhalb der Konfigurationen.
-* **Grenzen:** höchstens `64` `<config>`-Einträge und `16 KB` (als JSON) je Fahrzeug. Der Client prüft beides vor dem Senden und beantwortet eine zu große `CREATE_LISTING` selbst mit `REJECTED`, `reason="INVALID_REQUEST"`, damit Lua das Fahrzeug aus der Treuhand zurückgibt. Höchstens `20` offene Online-Angebote je Hof (`LIMIT_REACHED`), getrennt von den 20 Einträgen des Vertragsboards (3.5).
-* **Filterung im Spiel:** Der Rust-Client reicht alle Angebote durch. Lua zeigt nur Angebote an, deren Store-Item lokal existiert, deren Mod-Hash übereinstimmt und deren `saveId`s exakt auflösen (kein Fallback auf ähnliche Konfigurationen).
-* **Treuhand & Nebenläufigkeit (wie Stage 2):** Bei `CREATE_LISTING` entfernt Lua das Fahrzeug aus der Welt und hält den Snapshot lokal als `PENDING_CREATE`; bei `REJECTED`, Rückzug oder Ablauf wird es am Händler-Abholplatz wiederhergestellt. Bei `BUY_LISTING` belastet Lua den Käufer erst nach `ACCEPTED`; das `ACCEPTED`-Ergebnis enthält das vollständige `<vehicle>`, aus dem der Käufer-Server das Fahrzeug baut.
-* **Fristen:** ausgehend `durationHours` (`1..168`), eingehend `remainingSeconds` (Echtzeit, unabhängig von der Ingame-Monatslänge).
-* **Ein Pool für alle Märkte:** Fahrzeugangebote sind wie Stage 2 unabhängig vom `X-Market-Token`; der offizielle Markt und alle privaten Märkte teilen einen Pool. Ein Marktwechsel (3.1.2) lässt Angebote, Treuhand und offene Abrechnungen unberührt.
-* **Lokal oder online:** Der Spieler wählt beim Anbieten „Lokal“ (nur dieser Server, Ingame-Monate, kein Bridge-Verkehr) oder „Online“ (dieses Kapitel). Eigene Online-Angebote kommen im Snapshot zurück und werden auch Höfen desselben Servers nur über `BUY_LISTING` verkauft. Lokale NPC-Händler fassen Online-Angebote nie an.
-* **Feld-Zuordnung im Mod:** `ageMonths` = `Vehicle.age` (Monate), `operatingHours` = `operatingTime / 3 600 000`, `materialTemplate` = `materialTemplateName` der Konfiguration.
-* **Server-Secret (wie 3.5, ein Secret je Savegame für beide Boards):** Fahrzeuge nutzen **dieselbe Savegame-Registrierung und dasselbe Secret** wie die Verträge. Die erste Aktion einer unbekannten `serverId` registriert sie, egal auf welchem Board; kommt das Secret über `/vehicles/actions`, erreicht es den Mod genauso wie in 3.5. Alle Regeln aus 3.5 gelten unverändert:
-  * Jedes `<request>` in `vehicleAction_*.xml` trägt `serverSecret="..."` (leer oder fehlend, solange keines bekannt ist). Der Client sendet es nur als Header `X-Server-Secret` (`POST /api/v1/vehicles/actions` und `GET /api/v1/vehicles/state?server_id=...`).
-  * Solange der Mod das vergebene Secret noch nicht selbst mitgesendet hat, enthält jede `gmVehicleSync_*.xml` (und jede `gmContractSync_*.xml`) `<serverIdentity serverId="..." serverSecret="..." />` direkt unter der Wurzel. Sendet der Mod es auf einem der beiden Boards mit, gilt es für beide als zugestellt.
-  * Der Client verwahrt Secrets je Backend und `serverId` im `tokens.vault`, gemeinsam für Verträge und Fahrzeuge.
-  * **Abfrage ohne Secret:** Ohne gültiges Secret fragt der Client das Board ohne `server_id` ab und nutzt es **nur für seine eigene Anzeige**. Ein solches Board wird nie in die Bridge geschrieben: Ohne `serverId` sähen eigene Angebote fremd aus. Der Mod sendet `REQUEST_SYNC`, sobald er Data-Host wird **und** sobald `vehiclesSupported` auf `true` wechselt.
-  * **Abgelehnt (`403 SERVER_SECRET_INVALID`):** Der Client schreibt `<result ... status="REJECTED" reason="SERVER_SECRET_INVALID" />`, auch für `REQUEST_SYNC` und `ACK_SETTLEMENT`. Liegt noch kein bestätigter Stand vor, enthält die Datei nur `<actionResults>`. **Ein fehlendes `<listings>` lässt das Board in Lua unverändert, ein leeres `<listings>` leert es.** Dateien nur mit Ergebnissen dürfen deshalb kein leeres `<listings>` enthalten.
-* **Fremde IDs (Maskierung):** Das Backend sendet die `serverId` eines anderen Savegames nie. Auf fremden Angeboten sind **`sellerServerId` und `createActionId` leer (`""`)**, denn `createActionId` beginnt mit der `serverId` des Verkäufers. Der Client reicht `""` unverändert durch und erfindet keine Werte. Lua behandelt Angebote mit nicht leerem `sellerServerId` als eigene (z. B. bei der Begrenzung auf 200 fremde Angebote). In Abrechnungen ist `targetServerId` immer die eigene `serverId`.
-* **Keine Rückgabe ohne Backend-Bestätigung (`PENDING_CREATE`):** Ein eingestelltes Fahrzeug bleibt ohne Zeitlimit in der Treuhand des Verkäufer-Servers (auch über Speichern/Laden und Data-Host-Wechsel), bis das Backend über das Schicksal entschieden hat:
-  * `CREATE_LISTING` → `ACCEPTED` (mit `remoteId`): Angebot läuft. `REJECTED`: Lua stellt das Fahrzeug aus dem lokalen Snapshot wieder her. Jedes Ergebnis trägt `createActionId` (bei `CREATE_LISTING` die eigene `actionId`, bei `CANCEL_LISTING` die des Angebots).
-  * Jedes eigene Angebot im Snapshot trägt `createActionId` (die `actionId` seiner `CREATE_LISTING`-Anfrage). Fehlt das `actionResult`, ordnet Lua ein `PENDING_CREATE` darüber seinem `remoteId` zu. Dafür liefert der Client auf **jedes** `REQUEST_SYNC` eine vollständige `gmVehicleSync_*.xml` mit `<listings>`, auch wenn sich nichts geändert hat.
-  * Bleibt ein `PENDING_CREATE` nach einem `REQUEST_SYNC` ohne Ergebnis und ohne Angebot, sendet Lua `CANCEL_LISTING` mit `createActionId` statt `remoteId`. Erst nach der Antwort gibt Lua das Fahrzeug zurück.
-  * Bleibt ein `CANCEL_LISTING` `120 s` ohne Antwort, sendet Lua es mit **neuer** `actionId` erneut (mit `remoteId` oder `createActionId`; ab Mod `v0.11.0.37` auch für Vertrags- und Angebotsrückzüge). Der Client reicht jede Wiederholung ans Backend weiter und verwirft sie nicht als Duplikat; nur dieselbe `actionId` ist idempotent.
-* **Antworten auf `CANCEL_LISTING` und `BUY_LISTING`:**
-  * Offenes Angebot zurückgezogen: `ACCEPTED` mit `<vehicle>`.
-  * Angebot vom selben Verkäufer **bereits zurückgezogen** (die erste Antwort kann verloren sein, z. B. Spielabsturz vor dem Speichern): wieder `ACCEPTED` mit `<vehicle>`.
-  * Angebot **abgelaufen** oder von einem Admin entfernt: `REJECTED`, `reason="EXPIRED"`; das Fahrzeug kommt mit der Abrechnung `LISTING_EXPIRED`. `BUY_LISTING` auf ein solches Angebot: ebenfalls `REJECTED`, `reason="EXPIRED"`.
-  * Angebot schon verkauft: `REJECTED`, `reason="LISTING_SOLD"`, die Auszahlung folgt als `LISTING_SOLD`-Abrechnung.
-  * `CANCEL_LISTING` per `createActionId`, deren `CREATE_LISTING` nie angekommen ist oder abgelehnt wurde: `ACCEPTED`, `reason="NOT_CREATED"`, ohne `<vehicle>` (bei Wiederholung erneut). Das Backend sperrt die `createActionId` dauerhaft: Eine verspätete `CREATE_LISTING` mit dieser `actionId` erhält `REJECTED`, `reason="NOT_CREATED"`; dieses Ergebnis steht sofort in `actionResults`, neben dem Cancel-Ergebnis.
-  * Angebot eines anderen Savegames oder Hofs zurückziehen: `REJECTED`, `reason="NOT_OWNER"`.
-  * Ein Admin kann ein offenes Angebot entfernen; der Verkäufer erhält dann eine normale `LISTING_EXPIRED`-Abrechnung.
-* **Kauf nur über Abrechnung (`LISTING_BOUGHT`):** Auf `BUY_LISTING` antwortet das Backend mit einem `actionResult` (`ACCEPTED`/`REJECTED`, nur Rückmeldung für die UI) **und** bei Erfolg mit einer Abrechnung `LISTING_BOUGHT` an den Käufer-Server (mit `<vehicle>`, `priceFactor`, `buyActionId`). Lua belastet den Käufer und baut das Fahrzeug **ausschließlich** über diese Abrechnung; sie wird bis zum `ACK_SETTLEMENT` erneut ausgeliefert und geht deshalb bei Ausfällen nicht verloren. Bis dahin reserviert Lua den Kaufpreis gegen weitere Käufe desselben Hofs. Fehlt am Händler der Platz, liefert der Käufer-Server später nach (Lua-intern).
-* **Quittung erst nach dem Speichern:** Lua quittiert Abrechnungen (`ACK_SETTLEMENT`, Fahrzeuge **und** Verträge) erst, nachdem der Spielstand gespeichert wurde. Unquittierte Abrechnungen über ein ganzes Autosave-Intervall oder länger sind normal; Lua bucht Wiederholungen nur einmal. Der Client schreibt eine `gmVehicleSync_*.xml` bzw. `gmContractSync_*.xml` (§3.5) mit offenen Abrechnungen höchstens alle `120 s` erneut (und nur, wenn keine ungelesene Datei mehr in `read/` liegt), sonst bei jeder Änderung.
-* **Ablehnungsgründe (`reason`):** vom Backend `INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING` (gleicher Server und Hof), `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED` (`REJECTED` bei einer `CREATE_LISTING` nach ihrem Cancel; `ACCEPTED` bei `CANCEL_LISTING` mit `createActionId`), `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED` (3.1.1); vom Client `SERVER_SECRET_INVALID`, `VEHICLES_NOT_SUPPORTED` (Backend bietet den Fahrzeugmarkt nicht an), `INVALID_REQUEST` (Grenzen oben überschritten). `LISTING_BUSY` ist für Auktionen reserviert und wird nie gesendet.
-* **JSON-Abbildung (Client <-> Backend):** Das JSON spiegelt das XML 1:1 (camelCase-Attribut = snake_case-Feld). `<vehicle>` ist ein **verschachteltes Objekt `vehicle`** in der Anfrage (`CREATE_LISTING`), in jedem Angebot, in Ergebnissen und in Abrechnungen. `<config>`-Elemente werden zu `vehicle.configurations[]` mit `name`, `save_id`, `is_active`, `is_bought`, `color` (`[r, g, b]` oder fehlend; im XML `color="r g b"`) und `material_template`. `mod_name` / `mod_file_hash` fehlen bei Basegame und DLC. Abrechnungen tragen `create_action_id` (`LISTING_SOLD`, `LISTING_EXPIRED`), `buy_action_id` (`LISTING_BOUGHT`), `buyer_name` (`LISTING_SOLD`) und `seller_name` (`LISTING_BOUGHT`); ungenutzte Felder sind `""` (im XML ebenfalls `""`). Abrechnungs-IDs der Fahrzeuge beginnen mit `vs_` und werden über `/vehicles/actions` quittiert (`set_` gehört zu den Verträgen). Die optionalen Query-Parameter `limit` und `compact` nutzt der Client nicht, er reicht immer das vollständige Board durch.
+* **Relative prices:** `priceFactor` (`float`, `0.70..1.30`) relative to the vehicle's **local dealer value** (base game formula `Vehicle.calculateSellPrice` from new price, age, hours, damage and wear). Euro amounts are **never** transferred; every server calculates on its own. If the dealer values of two servers differ (e.g. a map or mod with its own shop prices), seller and buyer pay different euro amounts; that is intended.
+* **Vehicle snapshot (`<vehicle>`):** `xmlFilename` in network form (`data/...`, `$pdlcdir$...`, `$moddir$FS25_Name/...`); for mods also `modName` + `modFileHash` (file hash from `g_modManager`; a modified mod with the same name has a different hash). Configurations by `saveId`, including custom paint (`color="r g b"`, `materialTemplate`). Condition: `ageMonths`, `operatingHours`, `damage` (`0..1`), `wear` (`0..1`). **Not** transferred: license plates, cargo, attached implements, mod-specific state outside the configurations.
+* **Limits:** at most `64` `<config>` entries and `16 KB` (as JSON) per vehicle. The client checks both before sending and answers an oversized `CREATE_LISTING` itself with `REJECTED`, `reason="INVALID_REQUEST"`, so Lua returns the vehicle from escrow. At most `20` open online listings per farm (`LIMIT_REACHED`), separate from the 20 entries of the contract board (3.5).
+* **Filtering in game:** the client passes all listings through. Lua shows only listings whose store item exists locally, whose mod hash matches and whose `saveId`s resolve exactly (no fallback to similar configurations).
+* **Escrow & concurrency (as in stage 2):** on `CREATE_LISTING` Lua removes the vehicle from the world and keeps the snapshot locally as `PENDING_CREATE`; on `REJECTED`, withdrawal or expiry it is restored at the dealer pickup spot. On `BUY_LISTING` Lua does not charge the buyer on the action result; payment and delivery happen only through the `LISTING_BOUGHT` settlement (see below).
+* **Deadlines:** outgoing `durationHours` (`1..168`), incoming `remainingSeconds` (real time, independent of the in-game month length).
+* **One pool for all markets:** like stage 2, vehicle listings do not depend on `X-Market-Token`; the official market and all private markets share one pool. A market switch (3.1.2) leaves listings, escrow and open settlements untouched.
+* **Local or online:** when listing, the player chooses "Local" (this server only, in-game months, no bridge traffic) or "Online" (this section). Own online listings come back in the snapshot and are sold to farms on the same server only through `BUY_LISTING`. Local NPC dealers never touch online listings.
+* **Field mapping in the mod:** `ageMonths` = `Vehicle.age` (months), `operatingHours` = `operatingTime / 3 600 000`, `materialTemplate` = `materialTemplateName` of the configuration.
+* **Server secret (as in 3.5, one secret per savegame for all boards):** vehicles use **the same savegame registration and the same secret** as contracts. The first action of an unknown `serverId` registers it, on whichever board; if the secret comes through `/vehicles/actions`, it reaches the mod the same way as in 3.5. All rules from 3.5 apply unchanged:
+  * Every `<request>` in `vehicleAction_*.xml` carries `serverSecret="..."` (empty or missing while none is known). The client sends it only as the `X-Server-Secret` header (`POST /api/v1/vehicles/actions` and `GET /api/v1/vehicles/state?server_id=...`).
+  * As long as the mod has not sent the issued secret itself, every `gmVehicleSync_*.xml` (and every `gmContractSync_*.xml`) contains `<serverIdentity serverId="..." serverSecret="..." />` directly under the root. Once the mod sends it on one board, it counts as delivered for all.
+  * The client keeps secrets per backend and `serverId` in `tokens.vault`, shared by contracts and vehicles.
+  * **Query without secret:** without a valid secret the client queries the board without `server_id` and uses it **only for its own display**. Such a board is never written to the bridge: without `serverId`, own listings would look foreign. The mod sends `REQUEST_SYNC` as soon as it becomes data host **and** as soon as `vehiclesSupported` switches to `true`.
+  * **Rejected (`403 SERVER_SECRET_INVALID`):** the client writes `<result ... status="REJECTED" reason="SERVER_SECRET_INVALID" />`, also for `REQUEST_SYNC` and `ACK_SETTLEMENT`. Without a confirmed state the file contains only `<actionResults>`. **A missing `<listings>` leaves the board in Lua unchanged, an empty `<listings>` clears it.** Files with results only must therefore not contain an empty `<listings>`.
+* **Foreign ids (masking):** the backend never sends another savegame's `serverId`. On foreign listings **`sellerServerId` and `createActionId` are empty (`""`)**, because `createActionId` starts with the seller's `serverId`. The client passes `""` through unchanged and never invents values. Lua treats listings with a non-empty `sellerServerId` as its own (e.g. for the limit of 200 foreign listings). In settlements `targetServerId` is always the own `serverId`.
+* **No return without backend confirmation (`PENDING_CREATE`):** a listed vehicle stays in the seller server's escrow without a time limit (also across save / load and data host changes) until the backend has decided its fate:
+  * `CREATE_LISTING` -> `ACCEPTED` (with `remoteId`): the listing is live. `REJECTED`: Lua restores the vehicle from the local snapshot. Every result carries `createActionId` (for `CREATE_LISTING` its own `actionId`, for `CANCEL_LISTING` the listing's).
+  * Every own listing in the snapshot carries `createActionId` (the `actionId` of its `CREATE_LISTING` request). If the `actionResult` is missing, Lua matches a `PENDING_CREATE` to its `remoteId` through it. For this the client delivers a complete `gmVehicleSync_*.xml` with `<listings>` on **every** `REQUEST_SYNC`, even if nothing changed.
+  * If a `PENDING_CREATE` remains without a result and without a listing after a `REQUEST_SYNC`, Lua sends `CANCEL_LISTING` with `createActionId` instead of `remoteId`. Only after the answer does Lua return the vehicle.
+  * If a `CANCEL_LISTING` gets no answer for `120 s`, Lua sends it again with a **new** `actionId` (with `remoteId` or `createActionId`; from mod `v0.11.0.37` also for contract and offer withdrawals). The client forwards every repeat to the backend and does not drop it as a duplicate; only the same `actionId` is idempotent.
+* **Answers to `CANCEL_LISTING` and `BUY_LISTING`:**
+  * Open listing withdrawn: `ACCEPTED` with `<vehicle>`.
+  * Listing **already withdrawn** by the same seller (the first answer may have been lost, e.g. a game crash before saving): `ACCEPTED` with `<vehicle>` again.
+  * Listing **expired** or removed by an admin: `REJECTED`, `reason="EXPIRED"`; the vehicle comes with the `LISTING_EXPIRED` settlement. `BUY_LISTING` on such a listing: also `REJECTED`, `reason="EXPIRED"`.
+  * Listing already sold: `REJECTED`, `reason="LISTING_SOLD"`; the payout follows as a `LISTING_SOLD` settlement.
+  * `CANCEL_LISTING` by `createActionId` whose `CREATE_LISTING` never arrived or was rejected: `ACCEPTED`, `reason="NOT_CREATED"`, without `<vehicle>` (again on repeats). The backend blocks the `createActionId` permanently: a late `CREATE_LISTING` with this `actionId` gets `REJECTED`, `reason="NOT_CREATED"`; this result appears in `actionResults` right away, next to the cancel result.
+  * Withdrawing a listing of another savegame or farm: `REJECTED`, `reason="NOT_OWNER"`.
+  * An admin can remove an open listing; the seller then gets a normal `LISTING_EXPIRED` settlement.
+* **Purchase only through settlement (`LISTING_BOUGHT`):** on `BUY_LISTING` the backend answers with an `actionResult` (`ACCEPTED` / `REJECTED`, feedback for the UI only) **and**, on success, with a `LISTING_BOUGHT` settlement for the buyer server (with `<vehicle>`, `priceFactor`, `buyActionId`). Lua charges the buyer and builds the vehicle **only** through this settlement; it is delivered again until `ACK_SETTLEMENT` and is therefore not lost on outages. Until then Lua reserves the purchase price against further purchases by the same farm. If there is no room at the dealer, the buyer server delivers later (Lua internal).
+* **Ack only after saving:** Lua acknowledges settlements (`ACK_SETTLEMENT`, vehicles **and** contracts) only after the savegame has been saved. Unacknowledged settlements over a whole autosave interval or longer are normal; Lua books repeats only once. The client rewrites a `gmVehicleSync_*.xml` or `gmContractSync_*.xml` (3.5) with open settlements at most every `120 s` (and only when no unread file is left in `read/`), otherwise on every change.
+* **Rejection reasons (`reason`):** from the backend `INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING` (same server and farm), `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED` (`REJECTED` for a `CREATE_LISTING` after its cancel; `ACCEPTED` for `CANCEL_LISTING` with `createActionId`), `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED` (3.1.1, or a vehicle of a mod that is not supported); from the client `SERVER_SECRET_INVALID`, `VEHICLES_NOT_SUPPORTED` (the backend does not offer the vehicle market), `INVALID_REQUEST` (limits above exceeded). `LISTING_BUSY` is reserved for auctions and never sent.
+* **JSON mapping (Client <-> Backend):** the JSON mirrors the XML 1:1 (camelCase attribute = snake_case field). `<vehicle>` is a **nested `vehicle` object** in the request (`CREATE_LISTING`), in every listing, in results and in settlements. `<config>` elements become `vehicle.configurations[]` with `name`, `save_id`, `is_active`, `is_bought`, `color` (`[r, g, b]` or missing; in XML `color="r g b"`) and `material_template`. `mod_name` / `mod_file_hash` are missing for base game and DLC. Settlements carry `create_action_id` (`LISTING_SOLD`, `LISTING_EXPIRED`), `buy_action_id` (`LISTING_BOUGHT`), `buyer_name` (`LISTING_SOLD`) and `seller_name` (`LISTING_BOUGHT`); unused fields are `""` (also `""` in XML). Vehicle settlement ids start with `vs_` and are acknowledged through `/vehicles/actions` (`set_` belongs to contracts). The client does not use the optional query parameters `limit` and `compact`; it always passes the complete board through.
 
-1. **Ausgehende Aktionen (`write/vehicleAction_<date>_<seq>.xml`, `action="vehicleAction"`):**
+1. **Outgoing actions (`write/vehicleAction_<date>_<seq>.xml`, `action="vehicleAction"`):**
    ```xml
    <?xml version="1.0" encoding="utf-8" standalone="no"?>
    <gmDataSync action="vehicleAction">
@@ -506,20 +513,20 @@ Ab `FS25_GlobalMarket v0.9.9.34` unterstützt der Lua-Mod den serverübergreifen
        </request>
    </gmDataSync>
    ```
-   Unterstützte `subAction`-Werte: `CREATE_LISTING` (mit `<vehicle>`), `CANCEL_LISTING` (`remoteId`, oder `createActionId` beim Abgleich eines `PENDING_CREATE`), `BUY_LISTING` (`remoteId`), `ACK_SETTLEMENT` (`settlementIds="vs_1,vs_2"`), `REQUEST_SYNC`. `saleMode` ist vorerst immer `FIXED`; `AUCTION` ist für eine spätere Ausbaustufe reserviert.
+   Supported `subAction` values: `CREATE_LISTING` (with `<vehicle>`), `CANCEL_LISTING` (`remoteId`, or `createActionId` when reconciling a `PENDING_CREATE`), `BUY_LISTING` (`remoteId`), `ACK_SETTLEMENT` (`settlementIds="vs_1,vs_2"`), `REQUEST_SYNC`. `saleMode` is always `FIXED` for now; `AUCTION` is reserved for a later stage.
 
-2. **Eingehender Sync (`read/gmVehicleSync_<ts>_<seq>.xml`, `action="vehicleData"`):**
+2. **Incoming sync (`read/gmVehicleSync_<ts>_<seq>.xml`, `action="vehicleData"`):**
    ```xml
    <?xml version="1.0" encoding="utf-8" standalone="no"?>
    <gmDataSync action="vehicleData">
-       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- nur bis der Mod es selbst sendet -->
+       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- only until the mod sends it itself -->
        <listings>
-           <listing remoteId="v_301" createActionId="" saleMode="FIXED" sellerServerId="" sellerFarmId="1" sellerName="Nordhof" priceFactor="1.12" remainingSeconds="259200" status="OPEN"> <!-- fremdes Angebot: IDs maskiert -->
+           <listing remoteId="v_301" createActionId="" saleMode="FIXED" sellerServerId="" sellerFarmId="1" sellerName="Nordhof" priceFactor="1.12" remainingSeconds="259200" status="OPEN"> <!-- foreign listing: ids masked -->
                <vehicle xmlFilename="data/vehicles/fendt/vario700/vario700.xml" group="DRIVABLES" ageMonths="14" operatingHours="230" damage="0.05" wear="0.12">
                    <config name="motor" saveId="2" isActive="true" isBought="true" />
                </vehicle>
            </listing>
-           <listing remoteId="v_305" createActionId="a3f901c48b2e7d10_15000_1" saleMode="FIXED" sellerServerId="a3f901c48b2e7d10" sellerFarmId="1" sellerName="Hof Meier [Dedi EU]" priceFactor="1.1" remainingSeconds="258000" status="OPEN"> <!-- eigenes Angebot -->
+           <listing remoteId="v_305" createActionId="a3f901c48b2e7d10_15000_1" saleMode="FIXED" sellerServerId="a3f901c48b2e7d10" sellerFarmId="1" sellerName="Hof Meier [Dedi EU]" priceFactor="1.1" remainingSeconds="258000" status="OPEN"> <!-- own listing -->
                <vehicle xmlFilename="$moddir$FS25_ExampleTractor/tractor.xml" modName="FS25_ExampleTractor" modFileHash="3f1c...e9" group="DRIVABLES" ageMonths="26" operatingHours="412.5" damage="0.18" wear="0.31">
                    <config name="wheel" saveId="3" isActive="true" isBought="true" />
                    <config name="baseColor" saveId="4" isActive="true" isBought="true" color="0.62 0.05 0.04" materialTemplate="" />
@@ -544,38 +551,38 @@ Ab `FS25_GlobalMarket v0.9.9.34` unterstützt der Lua-Mod den serverübergreifen
        </settlements>
    </gmDataSync>
    ```
-   Unterstützte `settlement#type`-Werte: `LISTING_SOLD` (Verkäufer-Server zahlt lokal `priceFactor × Händlerwert` aus), `LISTING_EXPIRED` (mit `<vehicle>`; Verkäufer-Server stellt das Fahrzeug wieder her), `LISTING_BOUGHT` (mit `<vehicle>`; Käufer-Server belastet `priceFactor × Händlerwert` und baut das Fahrzeug). `CANCEL_LISTING`-Ergebnisse mit `status="ACCEPTED"` enthalten ebenfalls das `<vehicle>` zur Wiederherstellung (außer bei `reason="NOT_CREATED"`). `LISTING_SOLD` und `LISTING_EXPIRED` tragen zusätzlich `createActionId` des Angebots, damit der Verkäufer-Server auch ein Angebot zuordnen kann, dessen `CREATE_LISTING`-Ergebnis verloren ging (`remoteId` lokal noch unbekannt). Lua verarbeitet jedes `settlementId` idempotent und quittiert es via `ACK_SETTLEMENT` (nach dem Speichern, siehe oben). Der Client schreibt Gleitkommazahlen ohne überflüssige Nullen (`230`, `1.1`) und `<vehicle>` ohne `<config>` als leeres Element (`<vehicle ... />`).
+   Supported `settlement#type` values: `LISTING_SOLD` (the seller server pays out `priceFactor × dealer value` locally), `LISTING_EXPIRED` (with `<vehicle>`; the seller server restores the vehicle), `LISTING_BOUGHT` (with `<vehicle>`; the buyer server charges `priceFactor × dealer value` and builds the vehicle). `CANCEL_LISTING` results with `status="ACCEPTED"` also contain the `<vehicle>` for restoring it (except with `reason="NOT_CREATED"`). `LISTING_SOLD` and `LISTING_EXPIRED` also carry the listing's `createActionId`, so the seller server can match a listing whose `CREATE_LISTING` result was lost (`remoteId` still unknown locally). Lua processes every `settlementId` idempotently and acknowledges it with `ACK_SETTLEMENT` (after saving, see above). The client writes floats without trailing zeros (`230`, `1.1`) and a `<vehicle>` without `<config>` as an empty element (`<vehicle ... />`).
 
-### 3.7 Serverübergreifender Tiermarkt (Stage 4: `animalAction` & `animalData`)
+### 3.7 Cross-Server Animal Market (Stage 4: `animalAction` & `animalData`)
 
-> **Status:** Entwurf der Mod-Seite (2026-11-30), noch nicht umgesetzt. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. Der lokale Tiermarkt (Festpreis, Großnachfrage, Auktionen, NPC-Händler) ist im Mod ab `FS25_GlobalMarket v0.11.0.16` fertig und ingame getestet (`D-S-Agrarservice/FS25_GlobalMarket#15`). Freischaltung über `globalMarketOnline#animalsSupported="true"` (gleiches Capability-Prinzip wie `contractsSupported` / `vehiclesSupported`): Der Client setzt das Flag nur, solange er verbunden ist und das Backend in `/api/v1/meta/status` `animals_supported: true` meldet (Default `false`).
+> **Status:** draft by the mod side (2026-11-30), not implemented yet. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. The local animal market (fixed price, great demand, auctions, NPC dealers) is finished in the mod from `FS25_GlobalMarket v0.11.0.16` and tested in game (`D-S-Agrarservice/FS25_GlobalMarket#15`). Enabled through `globalMarketOnline#animalsSupported="true"` (same capability principle as `contractsSupported` / `vehiclesSupported`): the client sets the flag only while it is connected and the backend reports `animals_supported: true` in `/api/v1/meta/status` (default `false`).
 
-Der Ablauf entspricht bewusst dem Gebrauchtfahrzeugmarkt (3.6): gleiche Sub-Actions, gleiche Treuhand-, Abgleich- und Abrechnungsregeln, gleiches Server-Secret. Unterschiede gibt es nur beim Inhalt (`<animals>` statt `<vehicle>`), bei der Preisspanne und bei der Lieferung beim Käufer. Was hier nicht anders steht, gilt wie in 3.6.
+The flow deliberately matches the used vehicle market (3.6): the same sub-actions, the same escrow, reconciliation and settlement rules, the same server secret. Differences exist only in the content (`<animals>` instead of `<vehicle>`), the price range and the delivery on the buyer side. Anything not stated otherwise here works as in 3.6.
 
-* **Relative Preise:** `priceFactor` (`float`, `0.80..2.00`, wie beim lokalen Tiermarkt) bezogen auf den **lokalen Händlerwert genau dieser Tiere**: Verkaufspreis des Händlers für Rasse und Alter × Gesundheitsfaktor (Pferde zusätzlich Fitness), multipliziert mit der Anzahl. Es werden **niemals** Euro-Beträge übertragen; jeder Server rechnet selbst. Abweichende Händlerpreise zweier Server (Karte, Mods) sind gewollt.
-* **Tier-Abbild (`<animals>`):** genau eine Herde (Cluster) einer Rasse. Pflichtattribute:
-  * `subType` (`string`): Rassenname wie im Spielstand, z. B. `COW_HOLSTEIN`, `PIG_LANDRACE`, `HORSE_GRAY`.
-  * `type` (`string`): Tierart, z. B. `COW`, `PIG`, `HORSE`. Nur zur Anzeige und Filterung im Client/Backend; maßgeblich ist `subType`.
-  * `numAnimals` (`int`, `1..250`), `age` (`int`, Monate `0..60`), `health` (`int`, `0..100`), `reproduction` (`int`, `0..100`, Trächtigkeitsfortschritt).
-  * **Zusatzwerte der Rasse:** weitere Attribute, die das Spiel für diese Rasse speichert, z. B. bei Pferden `name`, `fitness`, `riding`, `dirt`, bei Pack-Tieren eigene Werte. Lua schreibt das `<animals>`-Element mit der **eigenen Speicherfunktion des Clusters** (`AnimalCluster:saveToXMLFile`) und liest es auf dem Zielserver mit `loadFromXMLFile` zurück. Dadurch sind Pack- und Mod-Rassen ohne Sonderfall abgedeckt.
-  * **Client und Backend reichen alle Attribute von `<animals>` unverändert durch.** Die Pflichtattribute werden geprüft, alle übrigen landen als Text-Paare im Feld `extra`. Grenzen: höchstens `16` Zusatzattribute, Name `^[A-Za-z][A-Za-z0-9_]{0,31}$`, Wert höchstens `128` Zeichen. Überschreitet eine `CREATE_LISTING` das, antwortet der Client selbst mit `REJECTED`, `reason="INVALID_REQUEST"`.
-  * **Nicht** übertragen: Herkunftsstall, Kennungen einzelner Tiere, Futter- oder Stallzustand.
-* **Ganze Angebote:** Ein Angebot wird immer vollständig gekauft (alle `numAnimals`), wie im lokalen Tiermarkt. Pferde und andere Einzeltier-Rassen haben `numAnimals="1"`.
-* **Filterung im Spiel:** Der Rust-Client reicht alle Angebote durch. Lua zeigt nur Angebote an, deren `subType` lokal existiert (Karte, DLC, Pack, Mod). Fehlt die Rasse, bleibt das Angebot unsichtbar; eigene Angebote mit lokal fehlender Rasse bleiben in der Treuhand erhalten.
-* **Grenzen:** höchstens `20` offene Online-Tierangebote je Hof (`LIMIT_REACHED`), getrennt von Verträgen (3.5) und Fahrzeugen (3.6).
-* **Fristen:** ausgehend `durationHours` (`1..168`), eingehend `remainingSeconds` (Echtzeit). Tiere in der Treuhand altern nicht und ihre Trächtigkeit läuft nicht weiter (wie lokal).
-* **Treuhand & Abgleich (wie 3.6):** Bei `CREATE_LISTING` nimmt Lua die Tiere aus dem Stall oder Viehanhänger und hält den Snapshot als `PENDING_CREATE`, ohne Zeitlimit, bis das Backend entschieden hat. `createActionId`, Abgleich per `REQUEST_SYNC`, `CANCEL_LISTING` per `remoteId` oder `createActionId`, Wiederholung nach `120 s` mit neuer `actionId` und alle Antworten auf `CANCEL_LISTING` / `BUY_LISTING` (inkl. `NOT_CREATED`, `EXPIRED`, `LISTING_SOLD`, `NOT_OWNER`) gelten genau wie in 3.6; wo dort `<vehicle>` steht, steht hier `<animals>`. Rückgabe beim Verkäufer wie lokal: Herkunftsstall, sonst ein Stall derselben Rasse, sonst das Abholfach am Viehhändler.
-* **Kauf nur über Abrechnung (`LISTING_BOUGHT`, wie 3.6):** Lua belastet den Käufer und liefert die Tiere ausschließlich über diese Abrechnung. Lieferung beim Käufer nach seiner Wahl im Spiel, rein lokal: in einen passenden eigenen Stall (plus Transportgebühr des Grundspiels) oder ins Abholfach am Viehhändler (Verladen auf den Viehanhänger). Die Wahl wird **nicht** übertragen. Bis zur Abrechnung reserviert Lua den Kaufpreis gegen weitere Käufe desselben Hofs.
-* **Quittung erst nach dem Speichern** und erneutes Ausliefern offener Abrechnungen: wie 3.6.
-* **Server-Secret (wie 3.5/3.6):** dieselbe Savegame-Registrierung und dasselbe Secret für alle drei Boards. `<serverIdentity>` steht auch in jeder `gmAnimalSync_*.xml`, solange der Mod das Secret noch nicht selbst mitgesendet hat. Der Mod sendet `REQUEST_SYNC`, sobald er Data-Host wird **und** sobald `animalsSupported` auf `true` wechselt.
-* **Fremde IDs (Maskierung, wie 3.6):** Auf fremden Angeboten sind `sellerServerId` und `createActionId` leer (`""`). Lua behandelt Angebote mit nicht leerem `sellerServerId` als eigene.
-* **Ein fehlendes `<listings>` lässt das Board in Lua unverändert, ein leeres `<listings>` leert es** (wie 3.6). Dateien nur mit Ergebnissen dürfen kein leeres `<listings>` enthalten.
-* **Lokal oder online:** Der Spieler wählt beim Anbieten „Lokal“ (Ingame-Monate, kein Bridge-Verkehr) oder „Online“. Lokale NPC-Händler fassen Online-Angebote nie an. Online-Auktionen sind **nicht** Teil dieses Abschnitts; `saleMode` ist immer `FIXED`, `AUCTION` bleibt reserviert und bekommt ein eigenes Issue.
-* **Inkompatible Tiersystem-Mods** (z. B. RealisticLivestock): Der Tiermarkt ist dort lokal und online abgeschaltet; Lua schreibt keine `animalAction`-Dateien.
-* **Ablehnungsgründe (`reason`):** wie 3.6 (`INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING`, `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED`, `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED`); vom Client `SERVER_SECRET_INVALID`, `ANIMALS_NOT_SUPPORTED`, `INVALID_REQUEST` (Grenzen oben überschritten).
-* **JSON-Abbildung (Client <-> Backend):** wie 3.6 (camelCase-Attribut = snake_case-Feld). `<animals>` wird zum verschachtelten Objekt `animals` mit `sub_type`, `type`, `num_animals`, `age`, `health`, `reproduction` und `extra` (Objekt aus Text-Paaren, z. B. `{"name": "Blitz", "fitness": "80"}`). Der Client schreibt `extra` als Attribute zurück auf `<animals>`. Abrechnungs-IDs der Tiere beginnen mit `as_` und werden über `/animals/actions` quittiert.
+* **Relative prices:** `priceFactor` (`float`, `0.80..2.00`, as in the local animal market) relative to the **local dealer value of exactly these animals**: the dealer's sell price for breed and age × health factor (horses also fitness), multiplied by the number of animals. Euro amounts are **never** transferred; every server calculates on its own. Different dealer prices on two servers (map, mods) are intended.
+* **Animal snapshot (`<animals>`):** exactly one herd (cluster) of one breed. Required attributes:
+  * `subType` (`string`): breed name as in the savegame, e.g. `COW_HOLSTEIN`, `PIG_LANDRACE`, `HORSE_GRAY`.
+  * `type` (`string`): animal type, e.g. `COW`, `PIG`, `HORSE`. Only for display and filtering in client and backend; `subType` is authoritative.
+  * `numAnimals` (`int`, `1..250`), `age` (`int`, months `0..60`), `health` (`int`, `0..100`), `reproduction` (`int`, `0..100`, pregnancy progress).
+  * **Breed-specific values:** further attributes the game stores for this breed, e.g. for horses `name`, `fitness`, `riding`, `dirt`, and pack animals' own values. Lua writes the `<animals>` element with the **cluster's own save function** (`AnimalCluster:saveToXMLFile`) and reads it back on the target server with `loadFromXMLFile`. Pack and mod breeds are covered without special cases.
+  * **Client and backend pass all attributes of `<animals>` through unchanged.** The required attributes are validated; all others end up as text pairs in the field `extra`. Limits: at most `16` extra attributes, name `^[A-Za-z][A-Za-z0-9_]{0,31}$`, value at most `128` characters. If a `CREATE_LISTING` exceeds them, the client answers it itself with `REJECTED`, `reason="INVALID_REQUEST"`.
+  * **Not** transferred: origin barn, ids of individual animals, feed or barn state.
+* **Whole listings:** a listing is always bought completely (all `numAnimals`), as in the local animal market. Horses and other single-animal breeds have `numAnimals="1"`.
+* **Filtering in game:** the client passes all listings through. Lua shows only listings whose `subType` exists locally (map, DLC, pack, mod). If the breed is missing, the listing stays invisible; own listings with a breed missing locally stay in escrow.
+* **Limits:** at most `20` open online animal listings per farm (`LIMIT_REACHED`), separate from contracts (3.5) and vehicles (3.6).
+* **Deadlines:** outgoing `durationHours` (`1..168`), incoming `remainingSeconds` (real time). Animals in escrow do not age and their pregnancy does not progress (as locally).
+* **Escrow & reconciliation (as in 3.6):** on `CREATE_LISTING` Lua takes the animals out of the barn or livestock trailer and keeps the snapshot as `PENDING_CREATE`, without a time limit, until the backend has decided. `createActionId`, reconciliation through `REQUEST_SYNC`, `CANCEL_LISTING` by `remoteId` or `createActionId`, the repeat after `120 s` with a new `actionId`, and all answers to `CANCEL_LISTING` / `BUY_LISTING` (including `NOT_CREATED`, `EXPIRED`, `LISTING_SOLD`, `NOT_OWNER`) work exactly as in 3.6; where 3.6 says `<vehicle>`, read `<animals>`. Return to the seller as locally: origin barn, otherwise a barn of the same breed, otherwise the pickup slot at the livestock dealer.
+* **Purchase only through settlement (`LISTING_BOUGHT`, as in 3.6):** Lua charges the buyer and delivers the animals only through this settlement. Delivery on the buyer side follows the buyer's choice in game and is purely local: into a matching own barn (plus the base game transport fee) or into the pickup slot at the livestock dealer (for loading onto a livestock trailer). The choice is **not** transferred. Until the settlement Lua reserves the purchase price against further purchases by the same farm.
+* **Ack only after saving** and repeated delivery of open settlements: as in 3.6.
+* **Server secret (as in 3.5 / 3.6):** the same savegame registration and the same secret for all three boards. `<serverIdentity>` also appears in every `gmAnimalSync_*.xml` as long as the mod has not sent the secret itself. The mod sends `REQUEST_SYNC` as soon as it becomes data host **and** as soon as `animalsSupported` switches to `true`.
+* **Foreign ids (masking, as in 3.6):** on foreign listings `sellerServerId` and `createActionId` are empty (`""`). Lua treats listings with a non-empty `sellerServerId` as its own.
+* **A missing `<listings>` leaves the board in Lua unchanged, an empty `<listings>` clears it** (as in 3.6). Files with results only must not contain an empty `<listings>`.
+* **Local or online:** when listing, the player chooses "Local" (in-game months, no bridge traffic) or "Online". Local NPC dealers never touch online listings. Online auctions are **not** part of this section; `saleMode` is always `FIXED`, `AUCTION` stays reserved and gets its own issue.
+* **Incompatible animal system mods** (e.g. RealisticLivestock): the animal market is switched off there, locally and online; Lua writes no `animalAction` files.
+* **Rejection reasons (`reason`):** as in 3.6 (`INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING`, `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED`, `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED`); from the client `SERVER_SECRET_INVALID`, `ANIMALS_NOT_SUPPORTED`, `INVALID_REQUEST` (limits above exceeded).
+* **JSON mapping (Client <-> Backend):** as in 3.6 (camelCase attribute = snake_case field). `<animals>` becomes the nested object `animals` with `sub_type`, `type`, `num_animals`, `age`, `health`, `reproduction` and `extra` (object of text pairs, e.g. `{"name": "Blitz", "fitness": "80"}`). The client writes `extra` back as attributes on `<animals>`. Animal settlement ids start with `as_` and are acknowledged through `/animals/actions`. Routes: `GET /api/v1/animals/state?server_id=...` and `POST /api/v1/animals/actions` (baseline in `D-S-Agrarservice/GlobalMarketServer#28`).
 
-1. **Ausgehende Aktionen (`write/animalAction_<date>_<seq>.xml`, `action="animalAction"`):**
+1. **Outgoing actions (`write/animalAction_<date>_<seq>.xml`, `action="animalAction"`):**
    ```xml
    <?xml version="1.0" encoding="utf-8" standalone="no"?>
    <gmDataSync action="animalAction">
@@ -584,18 +591,18 @@ Der Ablauf entspricht bewusst dem Gebrauchtfahrzeugmarkt (3.6): gleiche Sub-Acti
        </request>
    </gmDataSync>
    ```
-   Unterstützte `subAction`-Werte: `CREATE_LISTING` (mit `<animals>`), `CANCEL_LISTING` (`remoteId`, oder `createActionId` beim Abgleich eines `PENDING_CREATE`), `BUY_LISTING` (`remoteId`), `ACK_SETTLEMENT` (`settlementIds="as_1,as_2"`), `REQUEST_SYNC`.
+   Supported `subAction` values: `CREATE_LISTING` (with `<animals>`), `CANCEL_LISTING` (`remoteId`, or `createActionId` when reconciling a `PENDING_CREATE`), `BUY_LISTING` (`remoteId`), `ACK_SETTLEMENT` (`settlementIds="as_1,as_2"`), `REQUEST_SYNC`.
 
-2. **Eingehender Sync (`read/gmAnimalSync_<ts>_<seq>.xml`, `action="animalData"`):**
+2. **Incoming sync (`read/gmAnimalSync_<ts>_<seq>.xml`, `action="animalData"`):**
    ```xml
    <?xml version="1.0" encoding="utf-8" standalone="no"?>
    <gmDataSync action="animalData">
-       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- nur bis der Mod es selbst sendet -->
+       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- only until the mod sends it itself -->
        <listings>
-           <listing remoteId="a_401" createActionId="" saleMode="FIXED" sellerServerId="" sellerFarmId="2" sellerName="Nordhof" priceFactor="1.2" remainingSeconds="172800" status="OPEN"> <!-- fremdes Angebot: IDs maskiert -->
+           <listing remoteId="a_401" createActionId="" saleMode="FIXED" sellerServerId="" sellerFarmId="2" sellerName="Nordhof" priceFactor="1.2" remainingSeconds="172800" status="OPEN"> <!-- foreign listing: ids masked -->
                <animals subType="COW_HOLSTEIN" type="COW" numAnimals="8" age="26" health="100" reproduction="45" />
            </listing>
-           <listing remoteId="a_405" createActionId="a3f901c48b2e7d10_17000_1" saleMode="FIXED" sellerServerId="a3f901c48b2e7d10" sellerFarmId="1" sellerName="Hof Meier [Dedi EU]" priceFactor="1.15" remainingSeconds="259000" status="OPEN"> <!-- eigenes Angebot -->
+           <listing remoteId="a_405" createActionId="a3f901c48b2e7d10_17000_1" saleMode="FIXED" sellerServerId="a3f901c48b2e7d10" sellerFarmId="1" sellerName="Hof Meier [Dedi EU]" priceFactor="1.15" remainingSeconds="259000" status="OPEN"> <!-- own listing -->
                <animals subType="HORSE_GRAY" type="HORSE" numAnimals="1" age="38" health="96" reproduction="0" name="Blitz" fitness="82" riding="64" dirt="10" />
            </listing>
        </listings>
@@ -613,171 +620,73 @@ Der Ablauf entspricht bewusst dem Gebrauchtfahrzeugmarkt (3.6): gleiche Sub-Acti
        </settlements>
    </gmDataSync>
    ```
-   Unterstützte `settlement#type`-Werte: `LISTING_SOLD` (Verkäufer-Server zahlt lokal `priceFactor × Händlerwert` aus; der Händlerwert wird aus dem eigenen Treuhand-Snapshot berechnet), `LISTING_EXPIRED` (mit `<animals>`; Verkäufer-Server gibt die Tiere zurück), `LISTING_BOUGHT` (mit `<animals>`; Käufer-Server belastet `priceFactor × Händlerwert` und liefert die Tiere). `CANCEL_LISTING`-Ergebnisse mit `status="ACCEPTED"` enthalten ebenfalls `<animals>` (außer bei `reason="NOT_CREATED"`). Lua verarbeitet jedes `settlementId` idempotent und quittiert es via `ACK_SETTLEMENT` nach dem Speichern. Der Client schreibt Gleitkommazahlen ohne überflüssige Nullen (`1.2`).
+   Supported `settlement#type` values: `LISTING_SOLD` (the seller server pays out `priceFactor × dealer value` locally; the dealer value is calculated from its own escrow snapshot), `LISTING_EXPIRED` (with `<animals>`; the seller server returns the animals), `LISTING_BOUGHT` (with `<animals>`; the buyer server charges `priceFactor × dealer value` and delivers the animals). `CANCEL_LISTING` results with `status="ACCEPTED"` also contain `<animals>` (except with `reason="NOT_CREATED"`). Lua processes every `settlementId` idempotently and acknowledges it with `ACK_SETTLEMENT` after saving. The client writes floats without trailing zeros (`1.2`).
 
-3. **Offene Punkte für Backend und Client:**
-   * Prüft das Backend `subType` gegen eine Liste bekannter Rassen, oder nimmt es jeden Namen an (Mod-Rassen)? Vorschlag der Mod-Seite: jeden Namen annehmen (Format `^[A-Z][A-Z0-9_]{0,63}$`), die Filterung macht Lua.
-   * Grenze für `numAnimals` je Angebot: Vorschlag `250` (größte Herde im Grundspiel-Stall).
-   * Eigene Dateinamensklasse `gmAnimalSync_*` mit eigener Aufbewahrungsgrenze wie `gmVehicleSync_*` (`32` ungelesene Dateien).
+3. **Decisions on the former open points (2026-11-30, client view, baseline posted on `D-S-Agrarservice/GlobalMarketServer#28`):**
+   * The backend accepts any `subType` matching `^[A-Z][A-Z0-9_]{0,63}$` (pack and mod breeds); there is no list of known breeds. Lua filters.
+   * At most `250` animals per listing (`numAnimals`).
+   * `gmAnimalSync_*` is its own file name class with its own retention limit of `32` unread files, like `gmVehicleSync_*`.
 
 ---
 
-## 4. HUD-Status-Icon im Spiel (`GameInfoDisplay`)
+## 4. In-Game HUD Status Icon (`GameInfoDisplay`)
 
-Links neben der oberen rechten HUD-Leiste zeigt der Mod den aktuellen Verbindungsstatus des `GlobalMarketClient` farbcodiert an (sichtbar schaltbar in den Mod-Einstellungen):
+Left of the top right HUD bar the mod shows the current connection state of `GlobalMarketClient` as a colored icon (can be switched off in the mod settings):
 
-| Farbe | RGB-Wert | Bedeutung |
+| Color | RGB value | Meaning |
 | :--- | :--- | :--- |
-| **Grün** | `0.3, 0.8, 0.0` | Lokaler `GlobalMarketClient` läuft (`timestamp` aktuell), `isConnected="true"` und dieser Spieler-Client hält aktiv den **Data-Host-Token**. |
-| **Orange** | `1.0, 0.5, 0.0` | Lokaler `GlobalMarketClient` läuft und `isConnected="true"`, aber ein anderer Spieler hält aktuell den Data-Host-Token (**Standby / Failover bereit**). |
-| **Rot** | `1.0, 0.0, 0.0` | Lokaler `GlobalMarketClient` läuft, meldet aber `isConnected="false"` (keine Verbindung zum Backend-Server). |
-| **Grau** | `0.5, 0.5, 0.5` | Kein lokaler `GlobalMarketClient` aktiv (`Offline-Modus` oder regulärer MP-Client ohne eigene Begleit-App). |
+| **Green** | `0.3, 0.8, 0.0` | Local `GlobalMarketClient` is running (`timestamp` current), `isConnected="true"`, and this player client holds the **data host token**. |
+| **Orange** | `1.0, 0.5, 0.0` | Local `GlobalMarketClient` is running and `isConnected="true"`, but another player currently holds the data host token (**standby / failover ready**). |
+| **Red** | `1.0, 0.0, 0.0` | Local `GlobalMarketClient` is running but reports `isConnected="false"` (no connection to the backend). |
+| **Gray** | `0.5, 0.5, 0.5` | No local `GlobalMarketClient` active (offline mode, or a regular MP client without its own companion app). |
 
-* **Pulsieren:** Bei jedem verarbeiteten `gmDataSync_*.xml`-Paket pulsiert das HUD-Icon für `2 Sekunden` (sofern `isIconPulseActive` in den Einstellungen aktiviert ist).
-
----
-
-## 5. Konsolen-Befehle zum Testen der Schnittstelle im Spiel
-
-Das Datei-Polling in `GlobalMarket.lua` ist standardmäßig aktiv (`GlobalMarket.ENABLE_ONLINE_SYNC = true`) und startet automatisch auf Spieler-Clients/Hosts, sobald die Mission vollständig gestartet ist (`g_currentMission.isMissionStarted == true`).
-
-Bei aktiviertem **GM-Debug-Modus** (`GlobalMarketSettings.current.isDebugActive == true` in den In-Game-Einstellungen) stehen in der FS25-Entwicklerkonsole (`^` / `~`) folgende Diagnose-Befehle bereit:
-1. **`gmToggleOnlineSync [true|false]`**:
-   Schaltet die Online-Synchronisation zur Laufzeit an bzw. aus (erfordert Server-/Admin-Berechtigung; beim Ausschalten wird der gesicherte Offline-Marktbestand sofort wiederhergestellt).
-2. **`gmTestStatus <0|1|2|3>`**:
-   Simuliert lokal die 4 Zustände des HUD-Icons (`0 = Grau/Aus`, `1 = Orange/Standby`, `2 = Grün/Data-Host`, `3 = Rot/Backend getrennt`).
-3. **`gmTestBranding <0|off | 1 [logoFile] | 2 [marketName] | 3 [marketName] [logoFile]>`**:
-   Testet die 3 Online-Branding-Stufen inkl. `.dds`-Logo-Reload live im geöffneten Markt-Menü ohne Backend-Roundtrip.
-4. **`gmExportData`**:
-   Exportiert sämtliche FillTypes, Paletten, BigBags und Ballen der geladenen Map inkl. Kapazitäten und Basispreisen als Referenz-XML in `modSettings/FS25_GlobalMarket/`.
+* **Pulse:** on every processed `gmDataSync_*.xml` packet the HUD icon pulses for `2 seconds` (if `isIconPulseActive` is enabled in the settings).
 
 ---
 
-## 6. Rust-Referenzimplementierung (`GlobalMarketClient`)
+## 5. Console Commands for Testing the Interface in Game
 
-Die produktive Implementierung der XML-Bridge befindet sich im Repository `GlobalMarketClient` unter `src-tauri/src/` und nutzt `quick-xml` (Streaming-Reader & Escaping ohne DOM-Overhead) sowie `serde`.
+File polling in `GlobalMarket.lua` is active by default (`GlobalMarket.ENABLE_ONLINE_SYNC = true`) and starts automatically on player clients / hosts as soon as the mission has fully started (`g_currentMission.isMissionStarted == true`).
 
-### 6.1 Domain- & Bridge-Strukturen (`api/types.rs` & `bridge/xml.rs`)
-```rust
-use serde::{Deserialize, Serialize};
+With the **GM debug mode** enabled (`GlobalMarketSettings.current.isDebugActive == true` in the in-game settings), the FS25 developer console (`^` / `~`) offers these bridge-related commands:
+1. **`gmToggleOnlineSync [true|false]`**: switches online synchronization on or off at runtime (needs server / admin rights; switching off restores the saved offline market stock immediately).
+2. **`gmTestStatus <0|1|2|3>`**: simulates the 4 HUD icon states locally (`0 = gray / off`, `1 = orange / standby`, `2 = green / data host`, `3 = red / backend disconnected`).
+3. **`gmTestBranding <0|off | 1 [logoFile] | 2 [marketName] | 3 [marketName] [logoFile]>`**: tests the online branding tiers including the `.dds` logo reload live in the open market menu, without a backend round trip.
+4. **`gmTestNotice <planned [minutes] [duration] | restart [minutes] | info [text] | maintenance [minutes left] | unsupported | off>`**: shows a backend notice or offline reason (3.1.3) without a client.
+5. **`gmTestOnlineContracts <on|off|mock|secret|secretoff|reject>`**: tests the stage 2 capability and mock packets (3.5).
+6. **`gmTestOnlineVehicles`**: tests the stage 3 vehicle market without a client (3.6).
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum FillTypeStatus {
-    #[default]
-    Approved,
-    Pending,
-    Rejected,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum TransactionType {
-    Buy,
-    Sell,
-}
-
-/// 3-tier market branding metadata written onto <globalMarketOnline ...>
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeartbeatBranding {
-    pub branding_tier: u8,         // 0 = Standard, 1 = Logo, 2 = Private, 3 = Private + Logo
-    pub is_private_market: bool,
-    pub market_name: Option<String>, // Sanitized, <= 48 UTF-8 bytes
-    pub has_custom_logo: bool,
-    pub logo_file: Option<String>, // e.g. "logos/logo_9f4b2c10e8a1.dds"
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WhitelistItemDto {
-    pub name: String,
-    pub title: String,
-    pub category: String,
-    pub item_type: String,
-    pub base_price: f32,
-    pub source: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MarketItemDto {
-    pub fill_type: String,
-    pub title: Option<String>,
-    pub fill_level: i64,
-    pub trend: f32,
-    pub great_demand: bool,
-    pub great_demand_bonus: f32,
-    pub great_demand_remaining: i64,
-    pub status: FillTypeStatus,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TransactionRequest {
-    pub tx_id: String,
-    pub fill_type: String,
-    pub amount: i64, // Volume in whole liters (> 0)
-    pub tx_type: TransactionType,
-}
-
-#[derive(Debug, Clone)]
-pub enum IncomingPacket {
-    UpdateWhitelist { lang: String, items: Vec<WhitelistItemDto> },
-    Transactions(Vec<TransactionRequest>),
-    IgnoredUnknownAction(String),
-}
-```
-
-### 6.2 Atomares UTF-8-Schreiben ohne BOM (`bridge/xml.rs`)
-```rust
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::Path;
-use std::thread;
-use std::time::Duration;
-
-fn atomic_write_utf8_no_bom(
-    staging_dir: &Path,
-    target_path: &Path,
-    xml_content: &str,
-) -> Result<(), String> {
-    fs::create_dir_all(staging_dir).map_err(|e| e.to_string())?;
-    let tmp_path = staging_dir.join(format!("stage_{}.tmp", std::process::id()));
-
-    // Guarantee pure UTF-8 without BOM (0xEF 0xBB 0xBF)
-    let bytes = xml_content.trim_start_matches('\u{FEFF}').as_bytes();
-    debug_assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
-
-    {
-        let mut file = File::create(&tmp_path).map_err(|e| e.to_string())?;
-        file.write_all(bytes).map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())?;
-    }
-
-    // Atomic rename with brief retry in case GIANTS Engine holds a short read handle on Windows
-    for attempt in 0..5 {
-        match fs::rename(&tmp_path, target_path) {
-            Ok(()) => return Ok(()),
-            Err(_) if attempt < 4 => thread::sleep(Duration::from_millis(40)),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("Atomic rename failed: {e}"));
-            }
-        }
-    }
-    Ok(())
-}
-```
-
-### 6.3 Token-Tresor & Write-Only-Sicherheit (`config/vault.rs`)
-Markt-Schlüssel (`X-Market-Token`) für Tier-1 bis Tier-3 werden **niemals** in die XML-Austauschdateien oder im Klartext in `settings.json` geschrieben:
-* **OS-geschützte Ablage (`tokens.vault`):** Unter Windows verschlüsselt der Client gespeicherte Markt-Profile automatisch über die native **Windows Data Protection API (`CryptProtectData` / `CryptUnprotectData`)** an das aktuelle Windows-Benutzerkonto gebunden (`CRYPTPROTECT_UI_FORBIDDEN = 0x01`, komplett ohne UAC-Abfragen und ohne eingebettete App-Secrets). Unter Linux/macOS greift eine atomare Ablage mit strikten `0600`-Dateirechten.
-* **Write-Only IPC:** Das TypeScript/WebView-Frontend erhält über Tauri-IPC ausschließlich nicht-sensible Profil-Metadaten (`id`, `label`, `marketName`, `brandingTier`, `maskedHint`), niemals jedoch gespeicherte Token-Strings im Klartext.
+The mod has further `gm*` commands for its local markets (vehicles, animals, auctions, great demand, storage); they do not touch the bridge and are documented in the mod repository.
 
 ---
 
-## 7. Ausblick: Erweiterbarkeit über `<gmDataSync action="...">`
+## 6. Rust Reference Implementation (`GlobalMarketClient`)
 
-Der XML-Parser in `GlobalMarketSync.lua` und der Streaming-Parser in `src-tauri/src/bridge/xml.rs` werten das Root-Attribut `<gmDataSync action="...">` polymorph aus. Unbekannte `action`-Werte werden im Rust-Client über `IncomingPacket::IgnoredUnknownAction` kommentarlos übersprungen und sauber aus `write/` aufgeräumt.
+The production implementation of the XML bridge lives in the `GlobalMarketClient` repository under `src-tauri/src/` and uses `quick-xml` (streaming reader and escaping without DOM overhead) and `serde`. The source files are the reference; this section only points to them, so it cannot drift from the code:
 
-Dadurch kann dieselbe `read/`- und `write/`-Ordnerstruktur in zukünftigen Ausbaustufen für weitere geplante Handelsbereiche (wie **Viehhandel/Tierauktionen (`animalData`)**; Lieferverträge (`contractData`, 3.5) und Gebrauchtfahrzeuge (`vehicleData`, 3.6) sind bereits spezifiziert) genutzt werden, ohne den atomaren Dateitransport-Mechanismus ändern zu müssen.
+| Topic | Source |
+| :--- | :--- |
+| Path resolution per OS and edition (`BridgePaths`, `resolve_bridge_paths`) | `src-tauri/src/bridge/paths.rs` |
+| Reading `write/` packets (`IncomingPacket`: `UpdateWhitelist`, `Transactions`, `ContractActions`, `VehicleActions`, `SelectMarket`, `IgnoredUnknownAction`), writing `read/` files and the heartbeat, retention limits, atomic writes | `src-tauri/src/bridge/xml.rs` |
+| Main loop: polling, backend calls, retries, capability flags, map / identity handling | `src-tauri/src/bridge/coordinator.rs` |
+| Offline reasons and server notices (3.1.3) | `src-tauri/src/bridge/notice.rs` |
+| Logo conversion to `.dds` (3.1) | `src-tauri/src/bridge/dds.rs` |
+| Backend DTOs (`MarketItemDto`, `TransactionRequest`, contract / vehicle DTOs, `LoadedMap`) | `src-tauri/src/api/types.rs` |
+| HTTP client for the FastAPI backend (routes, headers, error codes) | `src-tauri/src/api/fastapi.rs` |
+| Integration tests of the bridge (mock backend on `127.0.0.1`) | `src-tauri/tests/bridge_suite.rs` |
+
+### 6.1 Atomic UTF-8 Writes Without BOM (`atomic_write_utf8_no_bom`, `bridge/xml.rs`)
+In short (see 1.3): write the complete content to `.staging/stage_<pid>_<seq>.tmp` without a leading `\u{FEFF}`, `sync_all()`, close, then `fs::rename` to the target, retried up to `5` times with `40 ms` pauses while the GIANTS Engine holds a short read handle on Windows. On final failure the temp file is removed and the error is logged; the next cycle writes again.
+
+### 6.2 Token Vault & Write-Only Security (`config/vault.rs`)
+Market keys (`X-Market-Token`) for tiers 1 to 3 and savegame secrets are **never** written to the XML exchange files or in plain text to `settings.json`:
+* **OS-protected storage (`tokens.vault`):** on Windows the client encrypts stored market profiles with the native **Windows Data Protection API (`CryptProtectData` / `CryptUnprotectData`)**, bound to the current Windows user account (`CRYPTPROTECT_UI_FORBIDDEN = 0x01`, no UAC prompts, no embedded app secrets). On Linux / macOS the vault is written atomically with strict `0600` file permissions.
+* **Write-only IPC:** the TypeScript / WebView frontend receives only non-sensitive profile metadata through Tauri IPC (`id`, `label`, `marketName`, `brandingTier`, `maskedHint`), never stored token strings in plain text.
+
+---
+
+## 7. Outlook: Extensibility through `<gmDataSync action="...">`
+
+The XML parser in `GlobalMarketSync.lua` and the streaming parser in `src-tauri/src/bridge/xml.rs` dispatch on the root attribute `<gmDataSync action="...">`. The client skips unknown `action` values through `IncomingPacket::IgnoredUnknownAction` and removes the file from `write/`.
+
+The same `read/` and `write/` folder structure therefore carries every trading area without changes to the atomic file transport: market data (3.3), transactions (3.4), contracts (`contractData`, 3.5), used vehicles (`vehicleData`, 3.6) and animals (`animalData`, 3.7, draft). Online auctions are planned as a later extension and will get their own section.
