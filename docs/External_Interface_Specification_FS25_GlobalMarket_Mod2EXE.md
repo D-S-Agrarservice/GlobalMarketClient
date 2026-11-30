@@ -62,6 +62,8 @@ Alle Pfade verstehen sich relativ zu `.../FarmingSimulator2025/modSettings/FS25_
 | `write/contractAction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="contractAction"`):** Ausgehende Stage-2-Aktion (`CREATE_*`, `CANCEL_*`, `ACCEPT_CONTRACT`, `DELIVER_CONTRACT`, `BUY_OFFER`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **Client liest, sendet idempotent ans Backend & löscht diese Datei.** |
 | `read/gmVehicleSync_<ts>[_<seq>].xml` | **Client -> Lua (Data-Host)** | **Transferdatei (`action="vehicleData"`, Stage 3, ab Client `0.9.17`):** Eingehende Online-Fahrzeugangebote, Action-Acks und `settlements` des Gebrauchtfahrzeugmarkts (siehe 3.6). Wird vom selben `1000 ms`-Poll gelesen & gelöscht. Eigene Dateinamensklasse wie `gmContractSync_*` (eigene Aufbewahrungsgrenze von `32` ungelesenen Dateien), damit keine andere Bereinigung ungelesene Quittungen verdrängt. |
 | `write/vehicleAction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="vehicleAction"`, Stage 3, ab Client `0.9.17`):** Ausgehende Fahrzeugmarkt-Aktion (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **Client liest, sendet idempotent ans Backend & löscht diese Datei.** |
+| `read/gmAnimalSync_<ts>[_<seq>].xml` | **Client -> Lua (Data-Host)** | **Transferdatei (`action="animalData"`, Stage 4, Entwurf):** Eingehende Online-Tierangebote, Action-Acks und `settlements` des Tiermarkts (siehe 3.7). Wird vom selben `1000 ms`-Poll gelesen & gelöscht. Eigene Dateinamensklasse wie `gmVehicleSync_*`. |
+| `write/animalAction_<date>_<id>.xml` | **Lua (Data-Host) -> Client** | **Transferdatei (`action="animalAction"`, Stage 4, Entwurf):** Ausgehende Tiermarkt-Aktion (`CREATE_LISTING`, `CANCEL_LISTING`, `BUY_LISTING`, `ACK_SETTLEMENT`, `REQUEST_SYNC`). **Client liest, sendet idempotent ans Backend & löscht diese Datei.** |
 
 ### 1.3 Verbindliche Datei-I/O-Regeln für Rust (`GlobalMarketClient`) & Lua
 1. **Atomares Schreiben über `.staging/` (Schutz vor Halb-Lese-Zugriffen & `getFiles`-Races):**
@@ -543,6 +545,80 @@ Ab `FS25_GlobalMarket v0.9.9.34` unterstützt der Lua-Mod den serverübergreifen
    </gmDataSync>
    ```
    Unterstützte `settlement#type`-Werte: `LISTING_SOLD` (Verkäufer-Server zahlt lokal `priceFactor × Händlerwert` aus), `LISTING_EXPIRED` (mit `<vehicle>`; Verkäufer-Server stellt das Fahrzeug wieder her), `LISTING_BOUGHT` (mit `<vehicle>`; Käufer-Server belastet `priceFactor × Händlerwert` und baut das Fahrzeug). `CANCEL_LISTING`-Ergebnisse mit `status="ACCEPTED"` enthalten ebenfalls das `<vehicle>` zur Wiederherstellung (außer bei `reason="NOT_CREATED"`). `LISTING_SOLD` und `LISTING_EXPIRED` tragen zusätzlich `createActionId` des Angebots, damit der Verkäufer-Server auch ein Angebot zuordnen kann, dessen `CREATE_LISTING`-Ergebnis verloren ging (`remoteId` lokal noch unbekannt). Lua verarbeitet jedes `settlementId` idempotent und quittiert es via `ACK_SETTLEMENT` (nach dem Speichern, siehe oben). Der Client schreibt Gleitkommazahlen ohne überflüssige Nullen (`230`, `1.1`) und `<vehicle>` ohne `<config>` als leeres Element (`<vehicle ... />`).
+
+### 3.7 Serverübergreifender Tiermarkt (Stage 4: `animalAction` & `animalData`)
+
+> **Status:** Entwurf der Mod-Seite (2026-11-30), noch nicht umgesetzt. Mod: `D-S-Agrarservice/FS25_GlobalMarket#37`. Backend: `D-S-Agrarservice/GlobalMarketServer#28` (`/api/v1/animals/*`). Client: `D-S-Agrarservice/GlobalMarketClient#7`. Der lokale Tiermarkt (Festpreis, Großnachfrage, Auktionen, NPC-Händler) ist im Mod ab `FS25_GlobalMarket v0.11.0.16` fertig und ingame getestet (`D-S-Agrarservice/FS25_GlobalMarket#15`). Freischaltung über `globalMarketOnline#animalsSupported="true"` (gleiches Capability-Prinzip wie `contractsSupported` / `vehiclesSupported`): Der Client setzt das Flag nur, solange er verbunden ist und das Backend in `/api/v1/meta/status` `animals_supported: true` meldet (Default `false`).
+
+Der Ablauf entspricht bewusst dem Gebrauchtfahrzeugmarkt (3.6): gleiche Sub-Actions, gleiche Treuhand-, Abgleich- und Abrechnungsregeln, gleiches Server-Secret. Unterschiede gibt es nur beim Inhalt (`<animals>` statt `<vehicle>`), bei der Preisspanne und bei der Lieferung beim Käufer. Was hier nicht anders steht, gilt wie in 3.6.
+
+* **Relative Preise:** `priceFactor` (`float`, `0.80..2.00`, wie beim lokalen Tiermarkt) bezogen auf den **lokalen Händlerwert genau dieser Tiere**: Verkaufspreis des Händlers für Rasse und Alter × Gesundheitsfaktor (Pferde zusätzlich Fitness), multipliziert mit der Anzahl. Es werden **niemals** Euro-Beträge übertragen; jeder Server rechnet selbst. Abweichende Händlerpreise zweier Server (Karte, Mods) sind gewollt.
+* **Tier-Abbild (`<animals>`):** genau eine Herde (Cluster) einer Rasse. Pflichtattribute:
+  * `subType` (`string`): Rassenname wie im Spielstand, z. B. `COW_HOLSTEIN`, `PIG_LANDRACE`, `HORSE_GRAY`.
+  * `type` (`string`): Tierart, z. B. `COW`, `PIG`, `HORSE`. Nur zur Anzeige und Filterung im Client/Backend; maßgeblich ist `subType`.
+  * `numAnimals` (`int`, `1..250`), `age` (`int`, Monate `0..60`), `health` (`int`, `0..100`), `reproduction` (`int`, `0..100`, Trächtigkeitsfortschritt).
+  * **Zusatzwerte der Rasse:** weitere Attribute, die das Spiel für diese Rasse speichert, z. B. bei Pferden `name`, `fitness`, `riding`, `dirt`, bei Pack-Tieren eigene Werte. Lua schreibt das `<animals>`-Element mit der **eigenen Speicherfunktion des Clusters** (`AnimalCluster:saveToXMLFile`) und liest es auf dem Zielserver mit `loadFromXMLFile` zurück. Dadurch sind Pack- und Mod-Rassen ohne Sonderfall abgedeckt.
+  * **Client und Backend reichen alle Attribute von `<animals>` unverändert durch.** Die Pflichtattribute werden geprüft, alle übrigen landen als Text-Paare im Feld `extra`. Grenzen: höchstens `16` Zusatzattribute, Name `^[A-Za-z][A-Za-z0-9_]{0,31}$`, Wert höchstens `128` Zeichen. Überschreitet eine `CREATE_LISTING` das, antwortet der Client selbst mit `REJECTED`, `reason="INVALID_REQUEST"`.
+  * **Nicht** übertragen: Herkunftsstall, Kennungen einzelner Tiere, Futter- oder Stallzustand.
+* **Ganze Angebote:** Ein Angebot wird immer vollständig gekauft (alle `numAnimals`), wie im lokalen Tiermarkt. Pferde und andere Einzeltier-Rassen haben `numAnimals="1"`.
+* **Filterung im Spiel:** Der Rust-Client reicht alle Angebote durch. Lua zeigt nur Angebote an, deren `subType` lokal existiert (Karte, DLC, Pack, Mod). Fehlt die Rasse, bleibt das Angebot unsichtbar; eigene Angebote mit lokal fehlender Rasse bleiben in der Treuhand erhalten.
+* **Grenzen:** höchstens `20` offene Online-Tierangebote je Hof (`LIMIT_REACHED`), getrennt von Verträgen (3.5) und Fahrzeugen (3.6).
+* **Fristen:** ausgehend `durationHours` (`1..168`), eingehend `remainingSeconds` (Echtzeit). Tiere in der Treuhand altern nicht und ihre Trächtigkeit läuft nicht weiter (wie lokal).
+* **Treuhand & Abgleich (wie 3.6):** Bei `CREATE_LISTING` nimmt Lua die Tiere aus dem Stall oder Viehanhänger und hält den Snapshot als `PENDING_CREATE`, ohne Zeitlimit, bis das Backend entschieden hat. `createActionId`, Abgleich per `REQUEST_SYNC`, `CANCEL_LISTING` per `remoteId` oder `createActionId`, Wiederholung nach `120 s` mit neuer `actionId` und alle Antworten auf `CANCEL_LISTING` / `BUY_LISTING` (inkl. `NOT_CREATED`, `EXPIRED`, `LISTING_SOLD`, `NOT_OWNER`) gelten genau wie in 3.6; wo dort `<vehicle>` steht, steht hier `<animals>`. Rückgabe beim Verkäufer wie lokal: Herkunftsstall, sonst ein Stall derselben Rasse, sonst das Abholfach am Viehhändler.
+* **Kauf nur über Abrechnung (`LISTING_BOUGHT`, wie 3.6):** Lua belastet den Käufer und liefert die Tiere ausschließlich über diese Abrechnung. Lieferung beim Käufer nach seiner Wahl im Spiel, rein lokal: in einen passenden eigenen Stall (plus Transportgebühr des Grundspiels) oder ins Abholfach am Viehhändler (Verladen auf den Viehanhänger). Die Wahl wird **nicht** übertragen. Bis zur Abrechnung reserviert Lua den Kaufpreis gegen weitere Käufe desselben Hofs.
+* **Quittung erst nach dem Speichern** und erneutes Ausliefern offener Abrechnungen: wie 3.6.
+* **Server-Secret (wie 3.5/3.6):** dieselbe Savegame-Registrierung und dasselbe Secret für alle drei Boards. `<serverIdentity>` steht auch in jeder `gmAnimalSync_*.xml`, solange der Mod das Secret noch nicht selbst mitgesendet hat. Der Mod sendet `REQUEST_SYNC`, sobald er Data-Host wird **und** sobald `animalsSupported` auf `true` wechselt.
+* **Fremde IDs (Maskierung, wie 3.6):** Auf fremden Angeboten sind `sellerServerId` und `createActionId` leer (`""`). Lua behandelt Angebote mit nicht leerem `sellerServerId` als eigene.
+* **Ein fehlendes `<listings>` lässt das Board in Lua unverändert, ein leeres `<listings>` leert es** (wie 3.6). Dateien nur mit Ergebnissen dürfen kein leeres `<listings>` enthalten.
+* **Lokal oder online:** Der Spieler wählt beim Anbieten „Lokal“ (Ingame-Monate, kein Bridge-Verkehr) oder „Online“. Lokale NPC-Händler fassen Online-Angebote nie an. Online-Auktionen sind **nicht** Teil dieses Abschnitts; `saleMode` ist immer `FIXED`, `AUCTION` bleibt reserviert und bekommt ein eigenes Issue.
+* **Inkompatible Tiersystem-Mods** (z. B. RealisticLivestock): Der Tiermarkt ist dort lokal und online abgeschaltet; Lua schreibt keine `animalAction`-Dateien.
+* **Ablehnungsgründe (`reason`):** wie 3.6 (`INVALID_REQUEST`, `UNKNOWN_SUB_ACTION`, `LISTING_NOT_FOUND`, `LISTING_SOLD`, `OWN_LISTING`, `LIMIT_REACHED`, `NOT_OWNER`, `EXPIRED`, `NOT_CREATED`, `RATE_LIMITED`, `CONTENT_NOT_SUPPORTED`); vom Client `SERVER_SECRET_INVALID`, `ANIMALS_NOT_SUPPORTED`, `INVALID_REQUEST` (Grenzen oben überschritten).
+* **JSON-Abbildung (Client <-> Backend):** wie 3.6 (camelCase-Attribut = snake_case-Feld). `<animals>` wird zum verschachtelten Objekt `animals` mit `sub_type`, `type`, `num_animals`, `age`, `health`, `reproduction` und `extra` (Objekt aus Text-Paaren, z. B. `{"name": "Blitz", "fitness": "80"}`). Der Client schreibt `extra` als Attribute zurück auf `<animals>`. Abrechnungs-IDs der Tiere beginnen mit `as_` und werden über `/animals/actions` quittiert.
+
+1. **Ausgehende Aktionen (`write/animalAction_<date>_<seq>.xml`, `action="animalAction"`):**
+   ```xml
+   <?xml version="1.0" encoding="utf-8" standalone="no"?>
+   <gmDataSync action="animalAction">
+       <request subAction="CREATE_LISTING" actionId="a3f901c48b2e7d10_17000_1" serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" farmId="1" farmName="Hof Meier [Dedi EU]" saleMode="FIXED" priceFactor="1.15" durationHours="72">
+           <animals subType="HORSE_GRAY" type="HORSE" numAnimals="1" age="38" health="96" reproduction="0" name="Blitz" fitness="82" riding="64" dirt="10" />
+       </request>
+   </gmDataSync>
+   ```
+   Unterstützte `subAction`-Werte: `CREATE_LISTING` (mit `<animals>`), `CANCEL_LISTING` (`remoteId`, oder `createActionId` beim Abgleich eines `PENDING_CREATE`), `BUY_LISTING` (`remoteId`), `ACK_SETTLEMENT` (`settlementIds="as_1,as_2"`), `REQUEST_SYNC`.
+
+2. **Eingehender Sync (`read/gmAnimalSync_<ts>_<seq>.xml`, `action="animalData"`):**
+   ```xml
+   <?xml version="1.0" encoding="utf-8" standalone="no"?>
+   <gmDataSync action="animalData">
+       <serverIdentity serverId="a3f901c48b2e7d10" serverSecret="Jx3k...Q8w" /> <!-- nur bis der Mod es selbst sendet -->
+       <listings>
+           <listing remoteId="a_401" createActionId="" saleMode="FIXED" sellerServerId="" sellerFarmId="2" sellerName="Nordhof" priceFactor="1.2" remainingSeconds="172800" status="OPEN"> <!-- fremdes Angebot: IDs maskiert -->
+               <animals subType="COW_HOLSTEIN" type="COW" numAnimals="8" age="26" health="100" reproduction="45" />
+           </listing>
+           <listing remoteId="a_405" createActionId="a3f901c48b2e7d10_17000_1" saleMode="FIXED" sellerServerId="a3f901c48b2e7d10" sellerFarmId="1" sellerName="Hof Meier [Dedi EU]" priceFactor="1.15" remainingSeconds="259000" status="OPEN"> <!-- eigenes Angebot -->
+               <animals subType="HORSE_GRAY" type="HORSE" numAnimals="1" age="38" health="96" reproduction="0" name="Blitz" fitness="82" riding="64" dirt="10" />
+           </listing>
+       </listings>
+       <actionResults>
+           <result actionId="a3f901c48b2e7d10_17000_2" subAction="BUY_LISTING" status="ACCEPTED" reason="" remoteId="a_401" createActionId="" remainingSeconds="0" />
+           <result actionId="a3f901c48b2e7d10_18000_1" subAction="CANCEL_LISTING" status="ACCEPTED" reason="" remoteId="a_399" createActionId="a3f901c48b2e7d10_12000_7" remainingSeconds="0">
+               <animals subType="PIG_LANDRACE" type="PIG" numAnimals="20" age="14" health="90" reproduction="0" />
+           </result>
+       </actionResults>
+       <settlements>
+           <settlement settlementId="as_51" type="LISTING_SOLD" targetServerId="a3f901c48b2e7d10" targetFarmId="1" remoteId="a_388" createActionId="a3f901c48b2e7d10_9000_5" buyActionId="" priceFactor="1.1" buyerName="Südhof" sellerName="" />
+           <settlement settlementId="as_52" type="LISTING_BOUGHT" targetServerId="a3f901c48b2e7d10" targetFarmId="2" remoteId="a_401" createActionId="" buyActionId="a3f901c48b2e7d10_17000_2" priceFactor="1.2" buyerName="" sellerName="Nordhof">
+               <animals subType="COW_HOLSTEIN" type="COW" numAnimals="8" age="26" health="100" reproduction="45" />
+           </settlement>
+       </settlements>
+   </gmDataSync>
+   ```
+   Unterstützte `settlement#type`-Werte: `LISTING_SOLD` (Verkäufer-Server zahlt lokal `priceFactor × Händlerwert` aus; der Händlerwert wird aus dem eigenen Treuhand-Snapshot berechnet), `LISTING_EXPIRED` (mit `<animals>`; Verkäufer-Server gibt die Tiere zurück), `LISTING_BOUGHT` (mit `<animals>`; Käufer-Server belastet `priceFactor × Händlerwert` und liefert die Tiere). `CANCEL_LISTING`-Ergebnisse mit `status="ACCEPTED"` enthalten ebenfalls `<animals>` (außer bei `reason="NOT_CREATED"`). Lua verarbeitet jedes `settlementId` idempotent und quittiert es via `ACK_SETTLEMENT` nach dem Speichern. Der Client schreibt Gleitkommazahlen ohne überflüssige Nullen (`1.2`).
+
+3. **Offene Punkte für Backend und Client:**
+   * Prüft das Backend `subType` gegen eine Liste bekannter Rassen, oder nimmt es jeden Namen an (Mod-Rassen)? Vorschlag der Mod-Seite: jeden Namen annehmen (Format `^[A-Z][A-Z0-9_]{0,63}$`), die Filterung macht Lua.
+   * Grenze für `numAnimals` je Angebot: Vorschlag `250` (größte Herde im Grundspiel-Stall).
+   * Eigene Dateinamensklasse `gmAnimalSync_*` mit eigener Aufbewahrungsgrenze wie `gmVehicleSync_*` (`32` ungelesene Dateien).
 
 ---
 
