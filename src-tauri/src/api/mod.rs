@@ -2,6 +2,7 @@
 
 pub mod fastapi;
 pub mod mock;
+pub mod signing;
 pub mod types;
 
 use crate::api::types::{
@@ -42,6 +43,10 @@ pub enum ApiError {
     /// name the content and is shown as is; the reason itself stays on the server.
     #[error("Map not supported by Global Market")]
     ContentNotSupported { label: Option<String> },
+    /// `HTTP 403` with a `SIGNATURE_*` code: the server did not accept the request signature
+    /// (client #13). `SIGNATURE_EXPIRED` arrives here only after the one retry with a corrected clock.
+    #[error("Request signature rejected ({})", .0.as_code())]
+    SignatureRejected(SignatureRejection),
     /// `HTTP 503` with code `MAINTENANCE` (Spec Section 3.1.3).
     #[error("Server maintenance in progress")]
     Maintenance {
@@ -51,6 +56,40 @@ pub enum ApiError {
     },
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+/// Why the server rejected a request signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureRejection {
+    /// `SIGNATURE_REQUIRED`: the signature headers are missing (an unsigned build).
+    Required,
+    /// `SIGNATURE_INVALID`: unknown key, wrong signature, or a client version outside the key's range.
+    Invalid,
+    /// `SIGNATURE_EXPIRED`: the timestamp is more than 120 s off the server clock.
+    Expired,
+    /// `SIGNATURE_KEY_RETIRED`: this release's key was retired, so the client has to update.
+    KeyRetired,
+}
+
+impl SignatureRejection {
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_uppercase().as_str() {
+            "SIGNATURE_REQUIRED" => Some(Self::Required),
+            "SIGNATURE_INVALID" => Some(Self::Invalid),
+            "SIGNATURE_EXPIRED" => Some(Self::Expired),
+            "SIGNATURE_KEY_RETIRED" => Some(Self::KeyRetired),
+            _ => None,
+        }
+    }
+
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Self::Required => "SIGNATURE_REQUIRED",
+            Self::Invalid => "SIGNATURE_INVALID",
+            Self::Expired => "SIGNATURE_EXPIRED",
+            Self::KeyRetired => "SIGNATURE_KEY_RETIRED",
+        }
+    }
 }
 
 pub trait BackendService: Send + Sync {

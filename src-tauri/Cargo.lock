@@ -1501,6 +1501,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "globalmarket-client"
 version = "0.9.19"
 dependencies = [
+ "http",
  "image",
  "notify",
  "quick-xml 0.37.5",

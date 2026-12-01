@@ -6538,3 +6538,218 @@ fn stage4_end_to_end_animal_auction_with_mock_backend() {
     mgr.shutdown();
     let _ = fs::remove_dir_all(&test_dir);
 }
+
+// ---------------------------------------------------------------------------
+// Request signing (client #13, server `src/services/signing.py`)
+// ---------------------------------------------------------------------------
+
+use globalmarket_client_lib::api::signing::{self, RequestSigner};
+use globalmarket_client_lib::api::SignatureRejection;
+
+/// Base64url of the bytes 0..=31, the secret of the reference vectors below.
+const TEST_SIGNING_SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+const TEST_SIGNING_KEY_ID: &str = "gmk_0a1b2c3d";
+
+fn test_signer() -> RequestSigner {
+    RequestSigner::from_secret(TEST_SIGNING_KEY_ID, TEST_SIGNING_SECRET).expect("valid test key")
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// Value of header `name` in a raw request captured by [`spawn_scripted_server`].
+fn raw_header<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    raw.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+/// Method, path, query and body of a raw request captured by [`spawn_scripted_server`].
+fn raw_parts(raw: &str) -> (String, String, String, String) {
+    let request_line = raw.lines().next().unwrap();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap().to_string();
+    let target = parts.next().unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let body = raw.split_once("\r\n\n").map(|(_, b)| b).unwrap_or("").to_string();
+    (method, path.to_string(), query.to_string(), body)
+}
+
+/// Recomputes the signature of a captured request and checks it against `X-Signature`.
+fn assert_valid_signature(raw: &str) -> i64 {
+    let (method, path, query, body) = raw_parts(raw);
+    let timestamp: i64 = raw_header(raw, "x-signature-timestamp").unwrap().parse().unwrap();
+    assert_eq!(raw_header(raw, "x-signature-key"), Some(TEST_SIGNING_KEY_ID));
+    let canonical = signing::canonical_string(
+        &method,
+        &path,
+        &query,
+        timestamp,
+        raw_header(raw, "x-client-id").unwrap_or(""),
+        raw_header(raw, "x-client-version").unwrap(),
+        body.as_bytes(),
+    );
+    assert_eq!(raw_header(raw, "x-signature"), Some(test_signer().sign(&canonical).as_str()));
+    timestamp
+}
+
+fn meta_status_json(server_time: i64) -> String {
+    format!(
+        "{{\"online\":true,\"min_exe_version\":\"0.9.9\",\"api_version\":\"2.14.0\",\"market_name\":\"Global Market Official\",\"server_time\":{server_time}}}"
+    )
+}
+
+const EMPTY_VEHICLE_STATE: &str =
+    r#"{"updated_at":5,"listings":[],"action_results":[],"settlements":[]}"#;
+
+#[test]
+fn signing_matches_the_server_reference_vectors() {
+    // RFC 4231 test case 2.
+    assert_eq!(
+        signing::hmac_sha256(b"Jefe", b"what do ya want for nothing?")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    // Computed with the server's reference implementation (`tests/test_signing.py`).
+    let signer = test_signer();
+    let post = signing::canonical_string(
+        "post",
+        "/api/v1/market/transactions",
+        "",
+        1_767_225_600,
+        "a1b2c3d4e5f60718",
+        "0.9.20",
+        br#"{"amount":1000}"#,
+    );
+    assert!(post.starts_with("GM-HMAC-SHA256-V1\nPOST\n/api/v1/market/transactions\n\n1767225600\n"));
+    assert!(!post.ends_with('\n'));
+    assert_eq!(
+        signer.sign(&post),
+        "2aa263573d4c990d707135336c8c8395714935f8dcb8fb3c8272a9714dd091d1"
+    );
+    let get = signing::canonical_string(
+        "GET",
+        "/api/v1/contracts/state",
+        "server_id=a3f901c48b2e7d10",
+        1_767_225_600,
+        "",
+        "0.9.20",
+        b"",
+    );
+    assert_eq!(
+        signer.sign(&get),
+        "eae952f3f5683a803f65fd69c668d0b44a8609cfbe63ae1ace8c71f4641ae9c6"
+    );
+    // Padding is optional, a broken secret is refused, the key id is kept.
+    let padded = RequestSigner::from_secret(TEST_SIGNING_KEY_ID, &format!("{TEST_SIGNING_SECRET}=")).unwrap();
+    assert_eq!(padded.sign(&get), signer.sign(&get));
+    assert_eq!(padded.key_id(), TEST_SIGNING_KEY_ID);
+    assert!(RequestSigner::from_secret(TEST_SIGNING_KEY_ID, "not base64!").is_none());
+    assert!(RequestSigner::from_secret("", TEST_SIGNING_SECRET).is_none());
+    assert!(!format!("{signer:?}").contains(TEST_SIGNING_SECRET));
+    // Only the handshake is exempt.
+    assert!(signing::is_exempt("GET", "/api/v1/meta/status"));
+    assert!(!signing::is_exempt("POST", "/api/v1/meta/status"));
+    assert!(!signing::is_exempt("GET", "/api/v1/market/state"));
+    // The key comes from the build environment only (none in CI test runs).
+    match (option_env!("GM_SIGNING_KEY_ID"), option_env!("GM_SIGNING_SECRET")) {
+        (Some(id), Some(secret)) if !id.trim().is_empty() => {
+            let embedded = RequestSigner::embedded().expect("embedded key");
+            assert_eq!(embedded.key_id(), id.trim());
+            let explicit = RequestSigner::from_secret(id, secret).unwrap();
+            assert_eq!(embedded.sign(&get), explicit.sign(&get));
+        }
+        _ => assert_eq!(signing::embedded_key_id(), None),
+    }
+}
+
+#[test]
+fn signed_requests_use_the_server_clock_and_skip_the_handshake() {
+    let server_time = unix_now() + 1000;
+    let (url, handle) = spawn_scripted_server(vec![
+        ("200 OK", "", meta_status_json(server_time)),
+        ("200 OK", "", EMPTY_VEHICLE_STATE.to_string()),
+    ]);
+    let api = FastApiBackend::new(url, None, "a1b2c3d4e5f60718".to_string()).unwrap();
+    api.set_request_signer(Some(test_signer()));
+
+    api.check_status().unwrap();
+    assert!((api.clock_offset_secs() - 1000).abs() <= 2, "offset {}", api.clock_offset_secs());
+    api.submit_vehicle_action(create_listing_request("a1b2c3d4e5f60718_15000_1"), None)
+        .unwrap();
+
+    let seen = handle.join().unwrap();
+    let version = globalmarket_client_lib::PROTOCOL_EXE_VERSION;
+    assert_eq!(raw_header(&seen[0], "x-client-version"), Some(version));
+    assert_eq!(raw_header(&seen[0], "x-signature"), None, "the handshake stays unsigned");
+    assert_eq!(raw_header(&seen[1], "x-client-version"), Some(version));
+    assert!(raw_parts(&seen[1]).3.contains("CREATE_LISTING"), "the body is signed as sent");
+    let timestamp = assert_valid_signature(&seen[1]);
+    assert!((timestamp - server_time).abs() <= 3, "timestamp {timestamp} vs {server_time}");
+}
+
+#[test]
+fn signature_expired_resyncs_the_clock_and_retries_once() {
+    let server_time = unix_now() - 5000;
+    let expired = format!("{{\"detail\":{{\"code\":\"SIGNATURE_EXPIRED\",\"server_time\":{server_time}}}}}");
+    let (url, handle) = spawn_scripted_server(vec![
+        ("403 Forbidden", "", expired.clone()),
+        ("200 OK", "", EMPTY_VEHICLE_STATE.to_string()),
+        ("403 Forbidden", "", expired.clone()),
+        ("403 Forbidden", "", expired),
+    ]);
+    let api = FastApiBackend::new(url, None, "a1b2c3d4e5f60718".to_string()).unwrap();
+    api.set_request_signer(Some(test_signer()));
+
+    api.submit_vehicle_action(create_listing_request("a1b2c3d4e5f60718_15000_1"), None)
+        .unwrap();
+    assert!((api.clock_offset_secs() + 5000).abs() <= 2);
+    // A second expiry after the retry ends as an error instead of looping.
+    let err = api
+        .submit_vehicle_action(create_listing_request("a1b2c3d4e5f60718_15000_2"), None)
+        .unwrap_err();
+    assert!(matches!(err, ApiError::SignatureRejected(SignatureRejection::Expired)), "{err:?}");
+
+    let seen = handle.join().unwrap();
+    assert_eq!(seen.len(), 4);
+    let first = assert_valid_signature(&seen[0]);
+    let retried = assert_valid_signature(&seen[1]);
+    assert!((first - unix_now()).abs() <= 3, "first attempt uses the local clock");
+    assert!((retried - server_time).abs() <= 3, "the retry uses the server clock");
+    assert_eq!(raw_parts(&seen[0]).3, raw_parts(&seen[1]).3, "the retry sends the same body");
+}
+
+#[test]
+fn signature_rejections_are_classified_and_unsigned_builds_are_not_retried() {
+    let body = |code: &str| format!("{{\"detail\":{{\"code\":\"{code}\"}}}}");
+    let (url, handle) = spawn_scripted_server(vec![
+        ("403 Forbidden", "", body("SIGNATURE_INVALID")),
+        ("403 Forbidden", "", body("SIGNATURE_KEY_RETIRED")),
+        ("403 Forbidden", "", body("SIGNATURE_REQUIRED")),
+        ("403 Forbidden", "", format!("{{\"detail\":{{\"code\":\"SIGNATURE_EXPIRED\",\"server_time\":{}}}}}", unix_now())),
+    ]);
+    let api = FastApiBackend::new(url, None, "a1b2c3d4e5f60718".to_string()).unwrap();
+    api.set_request_signer(Some(test_signer()));
+    let submit = |n: u32| api.submit_vehicle_action(create_listing_request(&format!("a1b2c3d4e5f60718_15000_{n}")), None);
+
+    assert!(matches!(submit(1), Err(ApiError::SignatureRejected(SignatureRejection::Invalid))));
+    assert!(matches!(submit(2), Err(ApiError::SignatureRejected(SignatureRejection::KeyRetired))));
+    api.set_request_signer(None);
+    assert!(matches!(submit(3), Err(ApiError::SignatureRejected(SignatureRejection::Required))));
+    // Unsigned: an expiry is reported as is, without a retry.
+    assert!(matches!(submit(4), Err(ApiError::SignatureRejected(SignatureRejection::Expired))));
+
+    let seen = handle.join().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(raw_header(&seen[2], "x-signature"), None);
+    assert_eq!(raw_header(&seen[2], "x-client-version"), Some(globalmarket_client_lib::PROTOCOL_EXE_VERSION));
+    assert_eq!(SignatureRejection::from_code(" signature_key_retired "), Some(SignatureRejection::KeyRetired));
+    assert_eq!(SignatureRejection::KeyRetired.as_code(), "SIGNATURE_KEY_RETIRED");
+}

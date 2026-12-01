@@ -11,7 +11,7 @@ use crate::api::types::{
     FillTypeStatus, MarketItemDto, ServerHandshake, ServerNotice, ServerSecret,
     VehicleActionRequest, VehicleStateResponse, AnimalActionRequest, AnimalStateResponse,
 };
-use crate::api::{ApiError, BackendService};
+use crate::api::{ApiError, BackendService, SignatureRejection};
 use crate::bridge::dds::{
     convert_logo_bytes_to_dds_file, decode_logo_rgba8, encode_rgba8_to_png_bytes,
     ensure_default_dsa_logo_dds, is_valid_cached_logo_dds, logo_cache_hash12,
@@ -3646,6 +3646,23 @@ fn emit_classified_backend_error(
                 ),
             );
         }
+        ApiError::SignatureRejected(rejection) => {
+            let (key, text) = match rejection {
+                SignatureRejection::Expired => (
+                    "logSignatureExpired",
+                    "The server rejected the request time. Please check that your computer sets date and time automatically – automatic reconnect active.",
+                ),
+                SignatureRejection::KeyRetired => (
+                    "logSignatureKeyRetired",
+                    "This client version is no longer accepted by the server. Please update GlobalMarketClient.",
+                ),
+                SignatureRejection::Required | SignatureRejection::Invalid => (
+                    "logSignatureRejected",
+                    "The server did not accept this client build. Please install the latest GlobalMarketClient from the official download page.",
+                ),
+            };
+            push_i18n_log_shared(shared, app_handle, LogLevel::Error, key, [], text.to_string());
+        }
         ApiError::Unauthorized => {
             push_i18n_log_shared(
                 shared,
@@ -3680,6 +3697,11 @@ fn backend_retry_hold(err: &ApiError) -> Option<Duration> {
             Some(Duration::from_secs((*retry_after_sec).clamp(1, 86_400)))
         }
         ApiError::ClientBlocked => Some(CLIENT_BLOCKED_RETRY),
+        // A build the server does not accept stays rejected until the player updates.
+        ApiError::SignatureRejected(SignatureRejection::Required | SignatureRejection::Invalid) => {
+            Some(SIGNATURE_REJECTED_RETRY)
+        }
+        ApiError::SignatureRejected(SignatureRejection::KeyRetired) => Some(SIGNATURE_KEY_RETIRED_RETRY),
         // No retries until another map is loaded (the `modInfo.xml` check lifts the hold) or a restart.
         ApiError::ContentNotSupported { .. } => Some(CONTENT_NOT_SUPPORTED_HOLD),
         _ => None,
@@ -3691,6 +3713,12 @@ const CONTENT_NOT_SUPPORTED_HOLD: Duration = Duration::from_secs(30 * 86_400);
 
 /// Handshake retry interval while the operators block this client (`403 CLIENT_BLOCKED`).
 const CLIENT_BLOCKED_RETRY: Duration = Duration::from_secs(300);
+
+/// Retry interval after `SIGNATURE_REQUIRED` / `SIGNATURE_INVALID` (client #13).
+const SIGNATURE_REJECTED_RETRY: Duration = Duration::from_secs(300);
+
+/// Retry interval after `SIGNATURE_KEY_RETIRED`: only an update helps.
+const SIGNATURE_KEY_RETIRED_RETRY: Duration = Duration::from_secs(1800);
 
 fn handle_backend_io_error(
     err: &ApiError,

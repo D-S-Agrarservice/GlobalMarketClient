@@ -369,8 +369,8 @@ impl FastApiBackend {
         }
 
         let (etag_opt, state, was_not_modified) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if resp.status() == StatusCode::NOT_FOUND
@@ -452,8 +452,8 @@ impl FastApiBackend {
         let req =
             self.apply_board_headers(self.client.post(url).json(&payload), server_id, server_secret);
         let (etag_opt, state) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if resp.status() == StatusCode::NOT_FOUND

@@ -324,6 +324,12 @@ pub fn build_diagnostic_report_with_secrets(
         if snapshot.has_dev_token { "set" } else { "none" }
     ));
     report.push_str(&format!(
+        "request_signing: \"{}\"\n",
+        crate::api::signing::embedded_key_id()
+            .map(|id| format!("key={id}"))
+            .unwrap_or_else(|| "off (unsigned build)".to_string())
+    ));
+    report.push_str(&format!(
         "loaded_map: \"{}\"\n",
         snapshot.loaded_map.as_deref().unwrap_or("unknown")
     ));

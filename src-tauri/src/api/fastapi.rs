@@ -25,15 +25,17 @@ use crate::api::types::{
     VehicleActionRequest, VehicleActionResultDto, VehicleConfigDto, VehicleDto,
     VehicleSettlementDto, VehicleStateResponse, WhitelistSyncRequest,
 };
-use crate::api::{ApiError, BackendService};
+use crate::api::signing::{self, RequestSigner};
+use crate::api::{ApiError, BackendService, SignatureRejection};
 use crate::bridge::dds::MAX_LOGO_RAW_BYTES;
 use crate::bridge::xml::sanitize_market_name;
-use reqwest::header::{ETAG, IF_NONE_MATCH, RETRY_AFTER};
+use reqwest::header::{HeaderName, HeaderValue, ETAG, IF_NONE_MATCH, RETRY_AFTER};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::error::Error as StdError;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 struct CachedMarketState {
@@ -70,6 +72,11 @@ pub struct FastApiBackend {
     contract_etag_cache: Mutex<Option<CachedContractState>>,
     vehicle_etag_cache: Mutex<Option<CachedVehicleState>>,
     animal_etag_cache: Mutex<Option<animals::CachedAnimalState>>,
+    /// Request signing key (client #13); `None` = unsigned build.
+    signer: RwLock<Option<RequestSigner>>,
+    /// Seconds added to the local clock for `X-Signature-Timestamp` (`server_time` of the last
+    /// handshake or of a `SIGNATURE_EXPIRED` answer).
+    clock_offset_secs: AtomicI64,
     client: reqwest::Client,
     runtime: tokio::runtime::Runtime,
 }
@@ -106,6 +113,8 @@ impl FastApiBackend {
             contract_etag_cache: Mutex::new(None),
             vehicle_etag_cache: Mutex::new(None),
             animal_etag_cache: Mutex::new(None),
+            signer: RwLock::new(RequestSigner::embedded()),
+            clock_offset_secs: AtomicI64::new(0),
             client,
             runtime,
         })
@@ -321,6 +330,131 @@ impl FastApiBackend {
         value.set_sensitive(true);
         Some(value)
     }
+
+    /// Replaces the request signing key (`None` = unsigned). Release builds sign with the key from
+    /// the build environment; this is for tests and local tools.
+    pub fn set_request_signer(&self, signer: Option<RequestSigner>) {
+        if let Ok(mut guard) = self.signer.write() {
+            *guard = signer;
+        }
+    }
+
+    /// Current correction of the local clock in seconds (`server_time` minus local time).
+    pub fn clock_offset_secs(&self) -> i64 {
+        self.clock_offset_secs.load(Ordering::Relaxed)
+    }
+
+    fn note_server_time(&self, server_time: i64) {
+        if server_time > 0 {
+            self.clock_offset_secs
+                .store(server_time - unix_now_secs(), Ordering::Relaxed);
+        }
+    }
+
+    /// Adds `X-Client-Version` and, with a key, the signature headers to a request for the backend.
+    /// Requests to other hosts (a remote logo) stay untouched. Returns whether it signed.
+    fn sign_request(&self, request: &mut reqwest::Request) -> bool {
+        let base_url = match self.base_url.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => return false,
+        };
+        if extract_scheme_and_authority(request.url().as_str())
+            != extract_scheme_and_authority(&base_url)
+        {
+            return false;
+        }
+        let version = crate::PROTOCOL_EXE_VERSION;
+        request.headers_mut().insert(
+            HeaderName::from_static("x-client-version"),
+            HeaderValue::from_static(version),
+        );
+        if signing::is_exempt(request.method().as_str(), request.url().path()) {
+            return false;
+        }
+        let Some(signer) = self.signer.read().ok().and_then(|g| g.clone()) else {
+            return false;
+        };
+        let timestamp = unix_now_secs() + self.clock_offset_secs();
+        let client_id = request
+            .headers()
+            .get("x-client-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = request.body().and_then(|b| b.as_bytes()).unwrap_or(&[]);
+        let canonical = signing::canonical_string(
+            request.method().as_str(),
+            request.url().path(),
+            request.url().query().unwrap_or(""),
+            timestamp,
+            &client_id,
+            version,
+            body,
+        );
+        let signature = signer.sign(&canonical);
+        let (Ok(key_id), Ok(mut signature)) = (
+            HeaderValue::from_str(signer.key_id()),
+            HeaderValue::from_str(&signature),
+        ) else {
+            return false;
+        };
+        signature.set_sensitive(true);
+        let headers = request.headers_mut();
+        headers.insert(HeaderName::from_static("x-signature-key"), key_id);
+        headers.insert(
+            HeaderName::from_static("x-signature-timestamp"),
+            HeaderValue::from(timestamp),
+        );
+        headers.insert(HeaderName::from_static("x-signature"), signature);
+        true
+    }
+
+    /// Sends a request to the backend, signed by [`Self::sign_request`]. A `403 SIGNATURE_EXPIRED`
+    /// corrects the clock offset from `detail.server_time` and retries once.
+    async fn execute(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut request = builder.build()?;
+        let signed = self.sign_request(&mut request);
+        let retry = if signed { request.try_clone() } else { None };
+        let resp = self.client.execute(request).await?;
+        if !signed || resp.status() != StatusCode::FORBIDDEN {
+            return Ok(resp);
+        }
+        let status = resp.status();
+        let version = resp.version();
+        let headers = resp.headers().clone();
+        let body = resp.bytes().await?;
+        if let (Some(server_time), Some(mut again)) = (signature_expired_server_time(&body), retry) {
+            self.note_server_time(server_time);
+            self.sign_request(&mut again);
+            return self.client.execute(again).await;
+        }
+        let mut rebuilt = http::Response::new(body);
+        *rebuilt.status_mut() = status;
+        *rebuilt.version_mut() = version;
+        *rebuilt.headers_mut() = headers;
+        Ok(reqwest::Response::from(rebuilt))
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `detail.server_time` of a `403 SIGNATURE_EXPIRED` body.
+fn signature_expired_server_time(body: &[u8]) -> Option<i64> {
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let detail = json.get("detail")?;
+    let code = detail.get("code")?.as_str()?;
+    if SignatureRejection::from_code(code) != Some(SignatureRejection::Expired) {
+        return None;
+    }
+    detail.get("server_time")?.as_i64().filter(|t| *t > 0)
 }
 
 /// Adds `X-Server-Secret` (marked sensitive, so it never shows up in debug output).
@@ -341,6 +475,9 @@ fn apply_server_secret(
 struct WireMetaStatus {
     #[serde(default = "default_true")]
     online: bool,
+    /// Server clock in Unix seconds (API 2.10+), the base of `X-Signature-Timestamp`.
+    #[serde(default)]
+    server_time: Option<i64>,
     #[serde(default = "default_min_ver")]
     min_exe_version: String,
     #[serde(
@@ -1243,8 +1380,8 @@ impl BackendService for FastApiBackend {
         let url = format!("{base_url}/api/v1/meta/status");
         let req = self.apply_auth_header(self.client.get(url));
         let result = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if !resp.status().is_success() {
@@ -1254,6 +1391,9 @@ impl BackendService for FastApiBackend {
                 .json()
                 .await
                 .map_err(|e| ApiError::Validation(e.to_string()))?;
+            if let Some(server_time) = parsed.server_time {
+                self.note_server_time(server_time);
+            }
             let resolved_logo =
                 resolve_safe_logo_url(parsed.market_logo_url, &base_url, has_token);
             let (branding_tier, is_private_market, market_name, market_logo_url) =
@@ -1315,8 +1455,8 @@ impl BackendService for FastApiBackend {
         };
         let req = self.apply_auth_header(self.client.post(url).json(&payload));
         let (etag_opt, state) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if !resp.status().is_success() {
@@ -1345,8 +1485,8 @@ impl BackendService for FastApiBackend {
         }
 
         let outcome = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
 
@@ -1397,8 +1537,8 @@ impl BackendService for FastApiBackend {
         };
         let req = self.apply_auth_header(self.client.post(url).json(&payload));
         let (etag_opt, state) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if !resp.status().is_success() {
@@ -1445,8 +1585,8 @@ impl BackendService for FastApiBackend {
         }
 
         let outcome = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
 
@@ -1544,8 +1684,8 @@ impl BackendService for FastApiBackend {
         let req =
             self.apply_board_headers(self.client.post(url).json(&payload), server_id, server_secret);
         let (etag_opt, raw_json) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if resp.status() == StatusCode::NOT_FOUND
@@ -1670,8 +1810,8 @@ impl BackendService for FastApiBackend {
         }
 
         let (etag_opt, state, was_not_modified) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if resp.status() == StatusCode::NOT_FOUND
@@ -1754,8 +1894,8 @@ impl BackendService for FastApiBackend {
         let req =
             self.apply_board_headers(self.client.post(url).json(&payload), server_id, server_secret);
         let (etag_opt, state) = self.runtime.block_on(async move {
-            let resp = req
-                .send()
+            let resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if resp.status() == StatusCode::NOT_FOUND
@@ -1834,8 +1974,8 @@ impl BackendService for FastApiBackend {
         }
 
         self.runtime.block_on(async move {
-            let mut resp = req
-                .send()
+            let mut resp = self
+                .execute(req)
                 .await
                 .map_err(|e| ApiError::Network(format_reqwest_error(&e)))?;
             if !resp.status().is_success() {
@@ -2045,6 +2185,7 @@ pub fn parse_maintenance_error(
 /// - `DEV_TOKEN_REQUIRED` / `DEV_TOKEN_INVALID` -> [`ApiError::DevTokenRejected`] (object form, development servers)
 /// - `CLIENT_BLOCKED` -> [`ApiError::ClientBlocked`] (object form)
 /// - `CONTENT_NOT_SUPPORTED` (`label`) -> [`ApiError::ContentNotSupported`] (object form)
+/// - `SIGNATURE_*` -> [`ApiError::SignatureRejected`] (object form)
 fn parse_classified_auth_error(
     root: &serde_json::Value,
     retry_after_hdr: Option<u64>,
@@ -2093,6 +2234,9 @@ fn parse_classified_auth_error(
                 }
                 if code.eq_ignore_ascii_case("CLIENT_BLOCKED") {
                     return Some(ApiError::ClientBlocked);
+                }
+                if let Some(rejection) = SignatureRejection::from_code(code) {
+                    return Some(ApiError::SignatureRejected(rejection));
                 }
                 if code.eq_ignore_ascii_case("CONTENT_NOT_SUPPORTED") {
                     let label = obj

@@ -101,6 +101,25 @@ jobs:
             fi
           done
 
+      # Every release signs its API requests with its own key (client #13). An admin creates it in the
+      # server admin (Protection -> Request signing, pinned to the release's version range); the secret
+      # is shown once and lives only in these repo secrets. Without it the build would be unsigned.
+      - name: Require request signing key
+        if: steps.check.outputs.should_build == 'true'
+        shell: bash
+        env:
+          GM_SIGNING_KEY_ID: ${{ secrets.GM_SIGNING_KEY_ID }}
+          GM_SIGNING_SECRET: ${{ secrets.GM_SIGNING_SECRET }}
+        run: |
+          if ! [[ "$GM_SIGNING_KEY_ID" =~ ^[A-Za-z0-9_]{1,32}$ ]]; then
+            echo "::error::Secret GM_SIGNING_KEY_ID is missing or invalid (the key id from the server admin, e.g. gmk_1a2b3c4d)."
+            exit 1
+          fi
+          if ! [[ "$GM_SIGNING_SECRET" =~ ^[A-Za-z0-9_-]{43}=?$ ]]; then
+            echo "::error::Secret GM_SIGNING_SECRET is missing or not the 32-byte base64url secret from the server admin."
+            exit 1
+          fi
+
   publish-tauri:
     name: Release (${{ matrix.label }})
     needs: prepare
@@ -184,6 +203,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           GM_EXTENDED_KEY_DIGEST: ${{ secrets.GM_EXTENDED_KEY_DIGEST }}
           GM_DEVELOPER_KEY_DIGEST: ${{ secrets.GM_DEVELOPER_KEY_DIGEST }}
+          GM_SIGNING_KEY_ID: ${{ secrets.GM_SIGNING_KEY_ID }}
+          GM_SIGNING_SECRET: ${{ secrets.GM_SIGNING_SECRET }}
         with:
           tagName: ${{ needs.prepare.outputs.tag_name }}
           releaseName: "GlobalMarketClient ${{ needs.prepare.outputs.tag_name }}"
